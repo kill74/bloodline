@@ -221,11 +221,6 @@ pub fn build_from(
     frames
 }
 
-/// Fold a full history (no baseline) into timeline frames.
-pub fn build(facts: Vec<CommitFacts>, stride: u64) -> Vec<Frame> {
-    build_from([], "", facts, stride)
-}
-
 test "count_lines handles empty, partial, and terminated files" {
     assert count_lines(std.bytes.of_str("")) == 0
     assert count_lines(std.bytes.of_str("a")) == 1
@@ -272,7 +267,7 @@ test "build tracks totals, churn, and breakdowns across commits" {
             Change { path: "src/main.rs", kind: .Modified, new_lines: 5 },
         ]),
     ]
-    let frames = build(facts, 1)
+    let frames = build_from([], "", facts, 1)
     assert frames.len() == 3
     assert frames[0].files == 2 && frames[0].loc == 3
     assert frames[0].added_lines == 3 && frames[0].deleted_lines == 0
@@ -294,7 +289,7 @@ test "build stride emits every Nth frame plus the last, staying exact" {
         fact("c2", "Ada", [Change { path: "a.txt", kind: .Modified, new_lines: 2 }]),
         fact("c3", "Ada", [Change { path: "a.txt", kind: .Modified, new_lines: 3 }]),
     ]
-    let frames = build(facts, 2)
+    let frames = build_from([], "", facts, 2)
     assert frames.len() == 2
     assert frames[0].oid == "c2" && frames[0].loc == 2
     assert frames[1].oid == "c3" && frames[1].loc == 3
@@ -322,7 +317,7 @@ test "build invariants hold for generated histories" {
             [Change { path, kind, new_lines: if kind is .Deleted { 0 } else { lines } }],
         ))
     }
-    let frames = build(facts, 3)
+    let frames = build_from([], "", facts, 3)
     assert frames.len() == 20
     for frame in frames.view_of() {
         let dir_files: u64 = 0

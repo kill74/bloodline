@@ -1,79 +1,25 @@
 namespace bloodline
 
-// SPIKE (throwaway, see docs/spike-pkg-git.md): prove pkg/git walk + diff +
-// blob reads end-to-end, now feeding the pure timeline core. The real CLI
-// replaces this in the next step.
-fn spike_kind(kind: git.diff.DeltaKind) -> timeline.ChangeKind {
-    match kind {
-        .Added => .Added
-        .Deleted => .Deleted
-        .Modified => .Modified
-        .TypeChanged => .TypeChanged
-    }
-}
-
-fn write_out_kind(kind: timeline.ChangeKind) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let label = match kind {
-        .Added => "added"
-        .Deleted => "deleted"
-        .Modified => "modified"
-        .TypeChanged => "typechanged"
-    }
-    std.sys.Stdio.write_out("  $label")?
-}
-
+// Interim entry while the CLI lands: load a repository through the git
+// source layer, fold it with the pure core, and print the frames.
 pub fn main() -> u8 fails { git.Error, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let path = if args.len() > 0 { args[0] } else { "." }
-        let repo = git.open(path)?
-        let store = git.object.Store.open(repo)?
-        let head = git.rev.rev_parse(repo, mut store, "HEAD")?
-        let opts = git.rev.WalkOptions { order: .Topo, first_parent: true }
-        let walk = git.rev.Walk.new(opts)
-        walk.push(head)
-        let entries = walk.walk(mut store)?
-        std.sys.Stdio.write_out("commits=${entries.len()}\n")?
-        let facts: Vec<timeline.CommitFacts> = []
-        let prev_tree: Option<git.Oid> = .None
-        for k in 0..entries.len() {
-            let idx = entries.len() - 1 - k
-            let .Some(entry) = entries.get_view(idx) else { continue }
-            let diffs = git.diff.diff_trees(
-                mut store,
-                prev_tree,
-                .Some(entry.commit.tree),
-                git.diff.TreeDiffOptions.default(),
-            )?
+        let loaded = gitsource.load(path, "HEAD", true, 0)?
+        std.sys.Stdio.write_out("commits=${loaded.facts.len()}\n")?
+        for i in 0..loaded.facts.len() {
+            let .Some(fact) = loaded.facts.get_view(i) else { continue }
             std.sys.Stdio.write_out(
-                "commit ${entry.oid.short_hex(7)} ${entry.commit.author.name} ${entry.commit.author.timestamp} ${entry.commit.summary}\n",
+                "commit ${fact.oid[0..7]} ${fact.author} ${fact.timestamp} ${fact.summary}\n",
             )?
-            let changes: Vec<timeline.Change> = []
-            for fd in diffs {
-                let new_lines: u64 = 0
-                if fd.new_oid is .Some(oid) {
-                    let data = store.read_blob(oid)?
-                    new_lines = timeline.count_lines(data)
-                }
-                write_out_kind(spike_kind(fd.kind))?
-                std.sys.Stdio.write_out(" ${fd.path} new_lines=${new_lines}\n")?
-                changes.push(timeline.Change {
-                    path: fd.path.clone(),
-                    kind: spike_kind(fd.kind),
-                    new_lines,
-                })
-            }
-            facts.push(timeline.CommitFacts {
-                oid: entry.oid.to_hex(),
-                timestamp: entry.commit.author.timestamp,
-                author: entry.commit.author.name.clone(),
-                author_email: entry.commit.author.email.clone(),
-                summary: entry.commit.summary.clone(),
-                changes,
-            })
-            prev_tree = .Some(entry.commit.tree)
         }
-        let frames = timeline.build(facts, 1)
+        let frames = timeline.build_from(
+            loaded.baseline,
+            loaded.baseline_author,
+            loaded.facts,
+            1,
+        )
         for i in 0..frames.len() {
             let .Some(frame) = frames.get_view(i) else { continue }
             std.sys.Stdio.write_out(
@@ -82,12 +28,4 @@ pub fn main() -> u8 fails { git.Error, std.sys.IoError } {
         }
         0
     }
-}
-
-test "spike helpers map delta kinds and core counts lines" {
-    assert timeline.count_lines(std.bytes.of_str("a\nb\nc")) == 3
-    assert spike_kind(.Added) is .Added
-    assert spike_kind(.Deleted) is .Deleted
-    assert spike_kind(.Modified) is .Modified
-    assert spike_kind(.TypeChanged) is .TypeChanged
 }

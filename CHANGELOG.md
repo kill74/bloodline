@@ -16,5 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pure timeline core (`bloodline.timeline`): incremental LOC/file tracking
   with per-directory, per-extension, and per-author breakdowns, churn,
   stride sampling, and invariant tests over generated histories.
+- Git source layer (`bloodline.gitsource`): translates a repository into
+  core inputs via `pkg/git` — first-parent walks, ranges (`A..B`), and
+  `max_count` windows with baseline seeding so totals stay exact.
+  Integration-tested against a fixture repository built in a temp dir.
 
 [Unreleased]: https://github.com/kill74/bloodline/compare/v0.1.0...HEAD

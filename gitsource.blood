@@ -1,0 +1,240 @@
+namespace bloodline.gitsource
+
+/// A repository translated into pure-core inputs: optional baseline changes
+/// seeding the state before the first fact, then facts oldest-first.
+pub struct Loaded {
+    pub baseline: Vec<bloodline.timeline.Change>
+    pub baseline_author: str
+    pub facts: Vec<bloodline.timeline.CommitFacts>
+}
+
+priv fn change_kind(kind: git.diff.DeltaKind) -> bloodline.timeline.ChangeKind {
+    match kind {
+        .Added => .Added
+        .Deleted => .Deleted
+        .Modified => .Modified
+        .TypeChanged => .TypeChanged
+    }
+}
+
+priv fn collect_tree(
+    mut store: git.object.Store,
+    tree: git.Oid,
+    prefix: str,
+    mut out: Vec<bloodline.timeline.Change>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let parsed = store.read_tree(tree)?
+    for entry in parsed.entries {
+        if entry.is_dir() {
+            collect_tree(
+                mut store,
+                entry.oid,
+                "${prefix}${entry.name}/",
+                mut out,
+            )?
+        } else if entry.is_file() {
+            let data = store.read_blob(entry.oid)?
+            out.push(bloodline.timeline.Change {
+                path: "${prefix}${entry.name}",
+                kind: .Added,
+                new_lines: bloodline.timeline.count_lines(data),
+            })
+        }
+    }
+}
+
+priv fn changes_between(
+    mut store: git.object.Store,
+    old_tree: Option<git.Oid>,
+    new_tree: git.Oid,
+) -> Vec<bloodline.timeline.Change> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let diffs = git.diff.diff_trees(
+        mut store,
+        old_tree,
+        .Some(new_tree),
+        git.diff.TreeDiffOptions.default(),
+    )?
+    let changes: Vec<bloodline.timeline.Change> = []
+    for fd in diffs {
+        let new_lines: u64 = 0
+        if fd.new_oid is .Some(oid) {
+            let data = store.read_blob(oid)?
+            new_lines = bloodline.timeline.count_lines(data)
+        }
+        changes.push(bloodline.timeline.Change {
+            path: fd.path.clone(),
+            kind: change_kind(fd.kind),
+            new_lines,
+        })
+    }
+    changes
+}
+
+/// Load `rev` from the repository at `path` as core inputs.
+///
+/// `rev` is a single revision (default `"HEAD"` at the CLI) or a range
+/// `A..B` (facts for commits in `(A, B]`, baseline seeded from `A`'s tree).
+/// With `max_count > 0` on a single revision only the newest that many
+/// commits are returned, again baseline-seeded from the parent of the
+/// oldest returned commit so totals stay exact. `first_parent` follows
+/// only first parents, like `git log --first-parent`.
+pub fn load(
+    path: str,
+    rev: str,
+    first_parent: bool,
+    max_count: u64,
+) -> Loaded needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(path)?
+    let store = git.object.Store.open(repo)?
+    let parts = rev.split("..")
+    let range_start = if parts.len() == 2 { parts[0].clone() } else { "" }
+    let end_spec = if parts.len() == 2 { parts[1].clone() } else { rev.clone() }
+    let end_oid = git.rev.rev_parse(repo, mut store, end_spec)?
+    let walk_opts = git.rev.WalkOptions {
+        order: .Topo,
+        first_parent,
+        max_count: if range_start == "" { max_count } else { 0 },
+    }
+    let walk = git.rev.Walk.new(walk_opts)
+    walk.push(end_oid)
+    let baseline: Vec<bloodline.timeline.Change> = []
+    let baseline_author: str = ""
+    let prev_tree: Option<git.Oid> = .None
+    if range_start != "" {
+        let start_oid = git.rev.rev_parse(repo, mut store, range_start)?
+        walk.hide(start_oid)
+        let start_commit = store.read_commit(start_oid)?
+        collect_tree(mut store, start_commit.tree, "", mut baseline)?
+        baseline_author = start_commit.author.name.clone()
+        prev_tree = .Some(start_commit.tree)
+    }
+    let entries = walk.walk(mut store)?
+    if range_start == "" && max_count > 0 && entries.len() > 0 {
+        let .Some(oldest) = entries.get_view(entries.len() - 1) else {
+            fail git.Error.NotARepo
+        }
+        if entries.len() == max_count {
+            if oldest.commit.parents.len() > 0 {
+                let .Some(parent) = oldest.commit.parents.get_cloned(0) else {
+                    fail git.Error.NotARepo
+                }
+                let parent_commit = store.read_commit(parent)?
+                collect_tree(mut store, parent_commit.tree, "", mut baseline)?
+                baseline_author = parent_commit.author.name.clone()
+                prev_tree = .Some(parent_commit.tree)
+            }
+        }
+    }
+    let facts: Vec<bloodline.timeline.CommitFacts> = []
+    for k in 0..entries.len() {
+        let idx = entries.len() - 1 - k
+        let .Some(entry) = entries.get_view(idx) else { continue }
+        let changes = changes_between(mut store, prev_tree, entry.commit.tree)?
+        facts.push(bloodline.timeline.CommitFacts {
+            oid: entry.oid.to_hex(),
+            timestamp: entry.commit.author.timestamp,
+            author: entry.commit.author.name.clone(),
+            author_email: entry.commit.author.email.clone(),
+            summary: entry.commit.summary.clone(),
+            changes,
+        })
+        prev_tree = .Some(entry.commit.tree)
+    }
+    Loaded { baseline, baseline_author, facts }
+}
+
+priv fn run_git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.Command {
+        program: "git",
+        args: args.clone(),
+        cwd: dir.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn make_fixture() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.test.TempDir.with_prefix("bloodline-fixture")?
+    errdefer std.test.TempDir.close_quiet(move dir)
+    run_git(dir.path(), ["init", "-q", "-b", "main"])?
+    run_git(dir.path(), ["config", "user.name", "Ada Lovelace"])?
+    run_git(dir.path(), ["config", "user.email", "ada@example.com"])?
+    std.sys.write_text(std.path.join(dir.path(), "a.txt"), "one\ntwo\n")?
+    std.sys.Fs.make_dir_all(std.path.join(dir.path(), "src"))?
+    std.sys.write_text(std.path.join(dir.path(), "src/main.rs"), "fn main() {}\n")?
+    run_git(dir.path(), ["add", "-A"])?
+    run_git(dir.path(), ["commit", "-q", "-m", "initial"])?
+    std.sys.write_text(std.path.join(dir.path(), "a.txt"), "one\ntwo\nthree\n")?
+    std.sys.write_text(
+        std.path.join(dir.path(), "src/main.rs"),
+        "fn main() {}\nfn helper() {}\nfn extra() {}\n",
+    )?
+    run_git(dir.path(), ["add", "-A"])?
+    run_git(dir.path(), ["-c", "user.name=Grace Hopper", "commit", "-q", "-m", "grow both files"])?
+    run_git(dir.path(), ["rm", "-q", "a.txt"])?
+    std.sys.write_text(
+        std.path.join(dir.path(), "src/main.rs"),
+        "fn main() {}\nfn helper() {}\nfn extra() {}\nfn more() {}\nfn even_more() {}\n",
+    )?
+    run_git(dir.path(), ["add", "-A"])?
+    run_git(dir.path(), ["commit", "-q", "-m", "delete a.txt, extend main.rs"])?
+    dir
+}
+
+test "load replays a fixture repo exactly" {
+    provide { std.sys.Host } {
+        let dir = make_fixture()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let loaded = load(dir.path(), "HEAD", true, 0)?
+        assert loaded.baseline.len() == 0
+        assert loaded.facts.len() == 3
+        assert loaded.facts[0].summary == "initial"
+        assert loaded.facts[2].summary == "delete a.txt, extend main.rs"
+        let frames = bloodline.timeline.build_from([], "", loaded.facts, 1)
+        assert frames.len() == 3
+        assert frames[0].files == 2 && frames[0].loc == 3
+        assert frames[1].files == 2 && frames[1].loc == 6
+        assert frames[2].files == 1 && frames[2].loc == 5
+        assert frames[2].added_lines == 2 && frames[2].deleted_lines == 3
+    }
+}
+
+test "load range A..B seeds baseline from A" {
+    provide { std.sys.Host } {
+        let dir = make_fixture()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let loaded = load(dir.path(), "HEAD~2..HEAD", true, 0)?
+        assert loaded.facts.len() == 2
+        assert loaded.baseline.len() == 2
+        let frames = bloodline.timeline.build_from(
+            loaded.baseline,
+            loaded.baseline_author,
+            loaded.facts,
+            1,
+        )
+        assert frames.len() == 2
+        assert frames[0].files == 2 && frames[0].loc == 6
+        assert frames[1].files == 1 && frames[1].loc == 5
+    }
+}
+
+test "load max_count window seeds baseline from parent" {
+    provide { std.sys.Host } {
+        let dir = make_fixture()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let loaded = load(dir.path(), "HEAD", true, 1)?
+        assert loaded.facts.len() == 1
+        assert loaded.baseline.len() == 2
+        let frames = bloodline.timeline.build_from(
+            loaded.baseline,
+            loaded.baseline_author,
+            loaded.facts,
+            1,
+        )
+        assert frames.len() == 1
+        assert frames[0].files == 1 && frames[0].loc == 5
+        assert frames[0].added_lines == 2 && frames[0].deleted_lines == 3
+    }
+}
