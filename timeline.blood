@@ -99,12 +99,101 @@ priv struct Acc {
     priv loc: u64 = 0
 }
 
-fn acc_add(mut accs: Map<str, Acc>, key: str, lines: u64) {
-    let cur = accs.get_cloned(key) ?? Acc {}
-    let next = Acc { files: cur.files + 1, loc: cur.loc + lines }
-    accs.insert(move key.clone(), next)
+/// Accumulator state kept across commits so a snapshot never re-scans the
+/// whole file set: `file_lines`/`file_author` track per-path state, `loc` is
+/// the running total, and the three breakdown maps are maintained
+/// incrementally as paths are added, modified, or deleted.
+priv struct AccState {
+    priv file_lines: Map<str, u64>
+    priv file_author: Map<str, str>
+    priv by_dir: Map<str, Acc>
+    priv by_ext: Map<str, Acc>
+    priv by_author: Map<str, Acc>
+    priv loc: u64
 }
 
+/// Adds `files` files and `lines` loc to the bucket `key` of `accs`.
+fn acc_add(mut accs: Map<str, Acc>, key: str, files: u64, lines: u64) {
+    let cur = accs.get_cloned(key) ?? Acc {}
+    accs.insert(key.clone(), Acc { files: cur.files + files, loc: cur.loc + lines })
+}
+
+/// Removes one file's contribution from the bucket `key` of `accs`; a bucket
+/// that drains to zero files is dropped, matching the old full-rebuild
+/// behavior where empty buckets never appear in a snapshot.
+fn acc_remove(mut accs: Map<str, Acc>, key: str, files: u64, lines: u64) {
+    let cur = accs.get_cloned(key) ?? Acc {}
+    let next_files = if cur.files > files { cur.files - files } else { 0 }
+    let next_loc = if cur.loc > lines { cur.loc - lines } else { 0 }
+    if next_files == 0 {
+        let _ = accs.remove(key)
+        return
+    }
+    accs.insert(key.clone(), Acc { files: next_files, loc: next_loc })
+}
+
+/// Applies one change to the running state and returns its (added, deleted)
+/// line churn. Changes are applied sequentially (like a full rebuild), so
+/// intermediate states of a path touched twice by one commit still produce
+/// identical churn. Keys are derived per change, never stored per path.
+fn apply_one(mut st: AccState, ch: Change, author: str) -> (u64, u64) {
+    let existed = st.file_author.contains(ch.path)
+    let old_lines = st.file_lines.get_cloned(ch.path) ?? 0
+    if ch.kind is .Deleted {
+        let added: u64 = 0
+        let deleted = if ch.new_lines > old_lines {
+            ch.new_lines - old_lines
+        } else if old_lines > ch.new_lines {
+            old_lines - ch.new_lines
+        } else {
+            0
+        }
+        let author_key = st.file_author.get_cloned(ch.path) ?? ""
+        let dir = dir_of(ch.path)
+        let ext = ext_of(ch.path)
+        let _ = st.file_lines.remove(ch.path)
+        let _ = st.file_author.remove(ch.path)
+        st.loc = if st.loc > old_lines { st.loc - old_lines } else { 0 }
+        if existed {
+            acc_remove(mut st.by_dir, dir, 1, old_lines)
+            acc_remove(mut st.by_ext, ext, 1, old_lines)
+            acc_remove(mut st.by_author, author_key, 1, old_lines)
+        }
+        (added, deleted)
+    } else {
+        let added = if ch.new_lines > old_lines {
+            ch.new_lines - old_lines
+        } else {
+            0
+        }
+        let deleted = if old_lines > ch.new_lines {
+            old_lines - ch.new_lines
+        } else {
+            0
+        }
+        let author_key = if existed {
+            st.file_author.get_cloned(ch.path) ?? ""
+        } else {
+            ""
+        }
+        let dir = dir_of(ch.path)
+        let ext = ext_of(ch.path)
+        if existed {
+            acc_remove(mut st.by_dir, dir, 1, old_lines)
+            acc_remove(mut st.by_ext, ext, 1, old_lines)
+            acc_remove(mut st.by_author, author_key, 1, old_lines)
+        }
+        let _ = st.file_lines.insert(ch.path.clone(), ch.new_lines)
+        let _ = st.file_author.insert(ch.path.clone(), author.clone())
+        st.loc = st.loc + ch.new_lines - old_lines
+        acc_add(mut st.by_dir, dir, 1, ch.new_lines)
+        acc_add(mut st.by_ext, ext, 1, ch.new_lines)
+        acc_add(mut st.by_author, author, 1, ch.new_lines)
+        (added, deleted)
+    }
+}
+
+/// Sorts buckets by loc descending, then key ascending.
 fn shares_of(accs: Map<str, Acc>) -> Vec<Share> {
     let out: Vec<Share> = []
     for key in accs.keys_view() {
@@ -120,71 +209,23 @@ fn shares_of(accs: Map<str, Acc>) -> Vec<Share> {
     out
 }
 
-fn apply(
-    mut file_lines: Map<str, u64>,
-    mut file_author: Map<str, str>,
-    changes: Vec<Change>,
-    author: str,
-) -> (u64, u64) {
-    let added: u64 = 0
-    let deleted: u64 = 0
-    for ch in changes {
-        let old_lines = file_lines.get_cloned(ch.path) ?? 0
-        if ch.kind is .Deleted {
-            if ch.new_lines > old_lines {
-                deleted += ch.new_lines - old_lines
-            }
-            if old_lines > ch.new_lines {
-                deleted += old_lines - ch.new_lines
-            }
-            file_lines.remove(ch.path)
-            file_author.remove(ch.path)
-        } else {
-            if ch.new_lines > old_lines {
-                added += ch.new_lines - old_lines
-            }
-            if old_lines > ch.new_lines {
-                deleted += old_lines - ch.new_lines
-            }
-            file_lines.insert(move ch.path.clone(), ch.new_lines)
-            file_author.insert(move ch.path.clone(), move author.clone())
-        }
-    }
-    (added, deleted)
-}
-
-fn snapshot(
-    file_lines: Map<str, u64>,
-    file_author: Map<str, str>,
-    facts: CommitFacts,
-    added: u64,
-    deleted: u64,
-) -> Frame {
-    let by_dir: Map<str, Acc> = Map.new()
-    let by_ext: Map<str, Acc> = Map.new()
-    let by_author: Map<str, Acc> = Map.new()
-    let loc: u64 = 0
-    for path in file_lines.keys_view() {
-        let lines = file_lines.get_cloned(path.clone()) ?? 0
-        loc += lines
-        acc_add(mut by_dir, dir_of(path), lines)
-        acc_add(mut by_ext, ext_of(path), lines)
-        let author = file_author.get_cloned(path) ?? ""
-        acc_add(mut by_author, author, lines)
-    }
+/// Builds one emitted frame from the running accumulator state. The breakdown
+/// maps are maintained incrementally by `apply_one`, so no full re-scan of
+/// the file set happens here; only the (small) bucket maps are read.
+fn snapshot(st: AccState, facts: CommitFacts, added: u64, deleted: u64) -> Frame {
     Frame {
         oid: facts.oid.clone(),
         timestamp: facts.timestamp,
         author: facts.author.clone(),
         summary: facts.summary.clone(),
-        files: file_lines.len(),
-        loc,
+        files: st.file_lines.len(),
+        loc: st.loc,
         added_lines: added,
         deleted_lines: deleted,
         changed_files: facts.changes.len(),
-        by_dir: shares_of(by_dir),
-        by_ext: shares_of(by_ext),
-        by_author: shares_of(by_author),
+        by_dir: shares_of(st.by_dir),
+        by_ext: shares_of(st.by_ext),
+        by_author: shares_of(st.by_author),
     }
 }
 
@@ -200,22 +241,33 @@ pub fn build_from(
     stride: u64,
 ) -> Vec<Frame> {
     let step = if stride == 0 { 1 } else { stride }
-    let file_lines: Map<str, u64> = Map.new()
-    let file_author: Map<str, str> = Map.new()
-    apply(mut file_lines, mut file_author, baseline, baseline_author)
+    let st = AccState {
+        file_lines: Map.new(),
+        file_author: Map.new(),
+        by_dir: Map.new(),
+        by_ext: Map.new(),
+        by_author: Map.new(),
+        loc: 0,
+    }
+    for i in 0..baseline.len() {
+        let .Some(ch) = baseline.get_view(i) else { continue }
+        let _ = apply_one(mut st, ch, baseline_author)
+    }
     let frames: Vec<Frame> = []
     let total = facts.len()
     for i in 0..total {
         let .Some(fact) = facts.get_view(i) else { continue }
-        let (added, deleted) = apply(
-            mut file_lines,
-            mut file_author,
-            fact.changes.clone(),
-            fact.author.clone(),
-        )
+        let added: u64 = 0
+        let deleted: u64 = 0
+        for j in 0..fact.changes.len() {
+            let .Some(ch) = fact.changes.get_view(j) else { continue }
+            let (a, dl) = apply_one(mut st, ch, fact.author)
+            added += a
+            deleted += dl
+        }
         let emit = (i + 1) % step == 0 || i == total - 1
         if emit {
-            frames.push(snapshot(file_lines, file_author, fact, added, deleted))
+            frames.push(snapshot(st, fact, added, deleted))
         }
     }
     frames
@@ -339,4 +391,106 @@ test "build invariants hold for generated histories" {
         }
         assert author_loc == frame.loc
     }
+}
+
+test "build matches a full rebuild with baseline seeding" {
+    let facts: Vec<CommitFacts> = [
+        fact("c1", "Ada", [
+            Change { path: "a.txt", kind: .Added, new_lines: 2 },
+            Change { path: "src/main.rs", kind: .Added, new_lines: 1 },
+        ]),
+        fact("c2", "Grace", [
+            Change { path: "a.txt", kind: .Modified, new_lines: 3 },
+            Change { path: "src/lib.rs", kind: .Deleted, new_lines: 0 },
+        ]),
+        fact("c3", "Ada", [Change { path: "x", kind: .Added, new_lines: 7 }]),
+    ]
+    let baseline: Vec<Change> = [
+        Change { path: "base.txt", kind: .Added, new_lines: 4 },
+        Change { path: "src/main.rs", kind: .Added, new_lines: 1 },
+    ]
+    let frames = build_from(baseline, "Root", facts, 1)
+    assert frames.len() == 3
+    assert frames[0].files == 3 && frames[0].loc == 7
+    assert frames[0].added_lines == 2 && frames[0].deleted_lines == 0
+    assert frames[1].files == 3 && frames[1].loc == 8
+    assert frames[1].added_lines == 1 && frames[1].deleted_lines == 0
+    assert frames[2].files == 4 && frames[2].loc == 15
+    assert frames[2].added_lines == 7 && frames[2].deleted_lines == 0
+    // c1 re-authorships src/main.rs to Ada, so Ada owns 1 + 7 = 8 loc;
+    // Root keeps only base.txt (4); Grace owns a.txt (3).
+    assert frames[2].by_author[0].key == "Ada" && frames[2].by_author[0].loc == 8
+    assert frames[2].by_author[1].key == "Root" && frames[2].by_author[1].loc == 4
+    assert frames[2].by_author[2].key == "Grace" && frames[2].by_author[2].loc == 3
+    // "" (x) and "txt" (base.txt + a.txt) tie at 7; key ascending puts "" first.
+    assert frames[2].by_ext[0].key == "" && frames[2].by_ext[0].loc == 7
+    assert frames[2].by_ext[1].key == "txt" && frames[2].by_ext[1].loc == 7
+    assert frames[2].by_ext[2].key == "rs" && frames[2].by_ext[2].loc == 1
+}
+
+// ---------------------------------------------------------------------------
+// Benchmarks (run with `blood bench -k <substr>`)
+// ---------------------------------------------------------------------------
+
+/// Synthetic history: `n` commits over `paths` top-level dirs, `commits`
+/// authors, up to 3 changes per commit with repeats (exercises dedup).
+priv fn bench_facts(n: u64, paths: u64, commits: u64) -> Vec<CommitFacts> {
+    let facts: Vec<CommitFacts> = []
+    let s: u64 = 42
+    for i in 0..n {
+        s = (s * 48271) % 2147483647
+        let pick = s % 16
+        let kind: ChangeKind = match pick {
+            0 => .Deleted,
+            1 => .TypeChanged,
+            2 | 3 => .Added,
+            _ => .Modified,
+        }
+        let changes: Vec<Change> = []
+        let j: u64 = 0
+        while j < 3 {
+            let pj = (s + j * 7919) % 100000
+            let p = "d${pj % paths}/sub/f${pj % (paths * 3)}.txt"
+            let k: ChangeKind = if kind is .Deleted { .Modified } else { kind }
+            changes.push(Change { path: p, kind: k, new_lines: (pj / 8) % 500 })
+            j += 1
+        }
+        facts.push(CommitFacts {
+            oid: "b${i}",
+            timestamp: 1700000000,
+            author: "author${i % commits}",
+            author_email: "",
+            summary: "bench commit ${i}",
+            changes,
+        })
+    }
+    facts
+}
+
+pub fn bench_build_frames(mut b: std.perf.Bencher) -> u64 {
+    let facts = bench_facts(250, 40, 20)
+    let acc: u64 = 0
+    while b.step() {
+        let frames = build_from([], "", facts, 1)
+        acc = acc + frames.len()
+    }
+    acc
+}
+
+pub fn bench_count_lines(mut b: std.perf.Bencher) -> u64 {
+    let data = std.bytes.of_str("the quick brown fox jumps over the lazy dog\n0123456789 abcdefghijklmnop\n")
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + count_lines(data.view_of())
+    }
+    acc
+}
+
+pub fn bench_dir_ext(mut b: std.perf.Bencher) -> u64 {
+    let path = "compiler/src/vm_exec/value.blood"
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + dir_of(path).len() + ext_of(path).len()
+    }
+    acc
 }

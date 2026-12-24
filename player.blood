@@ -18,12 +18,15 @@ pub struct State {
 @derive(Copy)
 priv struct Plot { cols: u64, rows: u64 }
 
-/// Palette: one cyan accent (bright edge, dim fill), white numerals.
+/// Palette: one cyan accent (bright edge, dim fill), white numerals, and a
+/// blue secondary reserved for the current frame's highlight (playhead,
+/// churn delta, live stat line) so chrome and data read at a glance.
 @derive(Copy)
 priv struct Palette {
     priv accent: tui.Color = tui.Color.ansi(6)
     priv dim: tui.Color = tui.Color.ansi(8)
     priv bright: tui.Color = tui.Color.ansi(15)
+    priv secondary: tui.Color = tui.Color.ansi(4)
 }
 
 priv fn pal() -> Palette { Palette {} }
@@ -103,26 +106,31 @@ pub fn format_axis_num(value: u64) -> str {
     }
 }
 
-/// Grouped decimal: `6404` -> `"6,404"`.
+/// Grouped decimal: `6404` -> `"6,404"`. ASCII digits get a fast path that
+/// appends whole runs without per-byte branches; the UTF-8 fallback only
+/// handles the (unreachable for u64) non-ASCII tail.
 pub fn format_grouped(value: u64) -> str {
     let text = "${value}"
     let bytes = std.bytes.of_str(text)
-    let out: str = ""
     let digits = bytes.len()
-    for i in 0..digits {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digits + digits / 3 + 1)
+    let i: u64 = 0
+    while i < digits {
         if i > 0 && (digits - i) % 3 == 0 {
-            out.push(",")
+            out.push_byte(44)
         }
         let b = bytes[i]
         if b < 128 {
             out.push_byte(b)
+            i += 1
         } else {
             let tail: Vec<u8> = bytes[i..digits].to_vec()
             let decoded = try { std.text.from_utf8(tail)? } catch { std.Malformed { .. } => "?" }
-            out.push(decoded)
+            out.push_str(decoded)
+            i = digits
         }
     }
-    out
+    out.to_str() ?? ""
 }
 
 /// Column heights (one per output column) of the filled area chart for
@@ -136,7 +144,19 @@ pub fn column_heights(
 ) -> Vec<u64> {
     let count = if upto + 1 < frames.len() { upto + 1 } else { frames.len() }
     let peak = peak_loc(frames, count)
-    let out: Vec<u64> = []
+    column_heights_peak(frames, count, cols, rows, peak)
+}
+
+/// Same as `column_heights`, but with the peak already known (the player
+/// computes it once per frame and reuses it here instead of re-scanning).
+priv fn column_heights_peak(
+    frames: Vec<bloodline.timeline.Frame>,
+    count: u64,
+    cols: u64,
+    rows: u64,
+    peak: u64,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(cols)
     if rows == 0 || cols == 0 {
         return out
     }
@@ -218,47 +238,186 @@ pub fn shares_text(shares: Vec<bloodline.timeline.Share>, limit: u64) -> str {
 // Drawing
 // ---------------------------------------------------------------------------
 
-fn draw_chart(plot: Plot, s: State, mut v: tui.View<Msg>) {
-    let p = pal()
+/// One line of header info: date, author, and summary for the current frame.
+fn line_meta(frame: bloodline.timeline.Frame) -> str {
+    "${bloodline.output.format_date(frame.timestamp)} · ${frame.author} · ${frame.summary}"
+}
+
+/// Current-frame stat line: files, total loc (bright), and churn delta.
+fn draw_stat_line(mut v: tui.View<Msg>, frame: bloodline.timeline.Frame, p: Palette) {
+    v.rich(tui.TextOptions {}) { mut v =>
+        v.span("${format_grouped(frame.files)} files · ", tui.Style { foreground: p.dim })
+        v.span("${format_grouped(frame.loc)} loc", tui.Style { bold: true, foreground: p.bright })
+        v.span(
+            " (+${frame.added_lines} -${frame.deleted_lines})",
+            tui.Style { foreground: p.secondary },
+        )
+    }
+}
+
+/// The area chart panel: y-axis labels, the filled area, the scrubber, and
+/// the date endpoints. `plot` is the chart grid inside the panel. A degenerate
+/// plot (no usable grid) falls back to the plain-text chart.
+fn draw_chart_panel(mut v: tui.View<Msg>, s: State, plot: Plot, p: Palette) {
     let rows = plot.rows
     let cols = plot.cols
-    let heights = column_heights(s.frames, s.idx, cols, rows)
+    if rows < 1 || cols < 1 {
+        v.text(chart_text(s.frames, s.idx, cols, rows), tui.TextOptions { foreground: p.accent })
+        return
+    }
     let count = if s.idx + 1 < s.frames.len() { s.idx + 1 } else { s.frames.len() }
     let peak = peak_loc(s.frames, count)
-    let axis_text = if s.frames.len() == 0 {
-        "no commits"
-    } else {
-        chart_text(s.frames, s.idx, cols, rows)
-    }
+    let heights = column_heights_peak(s.frames, count, cols, rows, peak)
     v.rich(tui.TextOptions {}) { mut v =>
         let r = rows
         while r >= 1 {
-        let level = peak * r / rows
-        let axis = format_axis_num(level)
-        let label = " ${axis} │"
-        v.span(label, tui.Style { foreground: p.dim })
-        for c in 0..cols {
-            let h = heights.get_cloned(c) ?? 0
-            let cur = c == cols - 1 && count > 0
-            if h >= r {
-                if r == h {
-                    v.span("▀", tui.Style { foreground: p.bright })
+            let level = peak * r / rows
+            let axis = format_axis_num(level)
+            v.span(" ${axis} │", tui.Style { foreground: p.dim })
+            for c in 0..cols {
+                let h = heights.get_cloned(c) ?? 0
+                let cur = c == cols - 1 && count > 0
+                if h >= r {
+                    if r == h {
+                        v.span("▀", tui.Style { foreground: p.bright })
+                    } else {
+                        v.span("▄", tui.Style { foreground: p.accent })
+                    }
+                } else if cur && c + 1 < cols {
+                    v.span(" ", tui.Style { foreground: p.dim })
                 } else {
-                    v.span("▄", tui.Style { foreground: p.accent })
+                    v.span(" ", tui.Style {})
                 }
-            } else if cur && c + 1 < cols {
-                v.span(" ", tui.Style { foreground: p.dim })
-            } else {
-                v.span(" ", tui.Style {})
             }
-        }
-        v.span("\n", tui.Style {})
-        r = r - 1
+            v.span("\n", tui.Style {})
+            r = r - 1
         }
     }
-    // Keep the plain-text chart reachable from production (axis fallback).
-    if axis_text.len() == 0 {
-        v.text("", tui.TextOptions {})
+    v.text(scrub_text(s.frames.len(), s.idx, cols), tui.TextOptions { foreground: p.accent })
+    let .Some(first) = s.frames.get_view(0) else { return }
+    let .Some(last) = s.frames.get_view(s.frames.len() - 1) else { return }
+    // The date endpoints need room for two 10-cell dates plus a gap; a plot
+    // too narrow for them keeps just the plain-text chart above.
+    if cols < 24 {
+        return
+    }
+    v.rich(tui.TextOptions {}) { mut v =>
+        v.span(bloodline.output.format_date(first.timestamp), tui.Style { foreground: p.dim })
+        for _ in 0..(cols - 24) {
+            v.span(" ", tui.Style {})
+        }
+        v.span(bloodline.output.format_date(last.timestamp), tui.Style { foreground: p.dim })
+    }
+}
+
+/// One share row: dim key (truncated to 10 cells, right-padded to a fixed
+/// 11-cell column), cyan bar scaled to fill `bar_cols` with a faint `░`
+/// track behind it, bright grouped loc count. The row is exactly
+/// `bar_cols + 16` cells wide, so it never overflows the panel. `rank` marks
+/// the top row, whose key gets the bright emphasis.
+fn draw_share_row(
+    mut v: tui.View<Msg>,
+    share: bloodline.timeline.Share,
+    max_loc: u64,
+    bar_cols: u64,
+    rank: u64,
+    p: Palette,
+) {
+    let raw_key = if share.key == "" { "(root)" } else { share.key }
+    let key = ui.tokens.fit_with(raw_key, 10, ui.tokens.Cut.Right, ui.tokens.WidthMethod.Unicode)
+    let bar_len = if max_loc == 0 || bar_cols == 0 {
+        0
+    } else {
+        share.loc * bar_cols / max_loc
+    }
+    let loc_text = format_grouped(share.loc)
+    let key_w = ui.tokens.str_width_with(key, ui.tokens.WidthMethod.Unicode)
+    let key_st = if rank == 0 {
+        tui.Style { foreground: p.bright, bold: true }
+    } else {
+        tui.Style { foreground: p.dim }
+    }
+    v.rich(tui.TextOptions {}) { mut v =>
+        v.span(" ${key}", key_st)
+        for _ in 0..(11 - key_w) {
+            v.span(" ", tui.Style {})
+        }
+        for _ in 0..bar_len {
+            v.span("█", tui.Style { foreground: p.accent })
+        }
+        for _ in 0..(bar_cols - bar_len) {
+            v.span("░", tui.Style { foreground: p.dim })
+        }
+        v.span(" ${loc_text}", tui.Style { bold: true, foreground: p.bright })
+        v.span("\n", tui.Style {})
+    }
+}
+
+/// The current-frame panel: title, then the directory/extension/author shares.
+fn draw_current_panel(mut v: tui.View<Msg>, s: State, bar_cols: u64, p: Palette) {
+    match s.frames.get_view(s.idx) {
+        .Some(frame) => {
+            v.text("current", tui.TextOptions { bold: true, foreground: p.bright })
+            shares_block(mut v, "by directory", frame.by_dir, 5, bar_cols, p)
+            shares_block(mut v, "by extension", frame.by_ext, 5, bar_cols, p)
+            shares_block(mut v, "by author", frame.by_author, 3, bar_cols, p)
+        }
+        .None => {
+            v.text("—", tui.TextOptions {})
+        }
+    }
+}
+
+fn shares_block(
+    mut v: tui.View<Msg>,
+    label: str,
+    shares: Vec<bloodline.timeline.Share>,
+    limit: u64,
+    bar_cols: u64,
+    p: Palette,
+) {
+    v.text(label, tui.TextOptions { bold: true, foreground: p.bright })
+    if shares.len() == 0 {
+        v.text("  (none)", tui.TextOptions { dim: true })
+        return
+    }
+    // Below 20 inner cells the bar layout cannot fit its key column and count;
+    // fall back to the plain-text rows.
+    if bar_cols < 1 {
+        v.text(shares_text(shares, limit), tui.TextOptions { foreground: p.accent })
+        return
+    }
+    let max_loc = shares[0].loc
+    let shown = if limit < shares.len() { limit } else { shares.len() }
+    for i in 0..shown {
+        let .Some(share) = shares.get_view(i) else { continue }
+        draw_share_row(mut v, share, max_loc, bar_cols, i, p)
+    }
+}
+
+/// Left chart panel box: rounded border in the theme's quiet frame color.
+fn chart_box(mut v: tui.View<Msg>) -> tui.Box {
+    let th = v.theme()
+    tui.Box {
+        width: tui.Sizing.Fill,
+        height: tui.Sizing.Fill,
+        border: tui.Border.Rounded,
+        border_color: th.border,
+        padding: tui.Insets.all(1),
+        clip: true,
+    }
+}
+
+/// Right current-frame panel box: rounded border in the theme's quiet frame color.
+fn current_box(mut v: tui.View<Msg>, width: u16) -> tui.Box {
+    let th = v.theme()
+    tui.Box {
+        width: tui.Sizing.Fixed { cells: width },
+        height: tui.Sizing.Fill,
+        border: tui.Border.Rounded,
+        border_color: th.border,
+        padding: tui.Insets.all(1),
+        clip: true,
     }
 }
 
@@ -266,98 +425,50 @@ fn draw(s: State, mut v: tui.View<Msg>) {
     let p = pal()
     let cols = v.width().to_u64()
     let rows = v.height().to_u64()
-    let right_w: u64 = if cols > 70 { 34 } else { 28 }
-    // Outer padding (1 each side) + row gap (2) + right panel border/padding (4).
-    let left_w: u64 = if cols > right_w + 4 { cols - right_w - 6 } else { cols / 2 }
+    // Right panel is a fixed 34-cell card (border + padding included) so the
+    // share rows below can budget their cells; the chart takes the rest.
+    let right_w: u64 = if cols > 60 { 34 } else { cols / 3 }
+    let right_inner = right_w - 4
+    // Share rows are `1 + 10 + 2 + bar + 1 + 6` cells wide, so the bar gets
+    // whatever is left after the key column and the loc column.
+    let bar_cols: u64 = if right_inner > 22 { right_inner - 22 } else { 1 }
+    // Outer padding (1 each side) + row gap (2).
+    let left_w: u64 = if cols > right_w + 4 { cols - right_w - 4 } else { cols / 2 }
     let chart_rows: u64 = if rows > 12 { rows - 10 } else { rows / 2 }
-    // Plot sits inside the left panel: border (2) + padding (4) + axis label (7).
+    // Plot sits inside the left panel: border (2) + padding (2) + axis label (8).
     let plot = Plot {
-        cols: if left_w > 13 { left_w - 13 } else { 1 },
+        cols: if left_w > 12 { left_w - 12 } else { 1 },
         rows: if chart_rows > 4 { chart_rows - 2 } else { 2 },
     }
-    v.col(tui.Box { padding: .all(1) }) { mut v =>
+    v.col(tui.Box { padding: tui.Insets.all(1), width: tui.Sizing.Fill, height: tui.Sizing.Fill }) { mut v =>
         v.text("bloodline — ${s.title}", tui.TextOptions { bold: true, foreground: p.bright })
         match s.frames.get_view(s.idx) {
             .Some(frame) => {
                 v.text(
-                    "${bloodline.output.format_date(frame.timestamp)} · ${frame.author} · ${frame.summary}",
+                    line_meta(frame),
                     tui.TextOptions { foreground: p.dim },
                 )
-                v.rich(tui.TextOptions {}) { mut v =>
-                    v.span("${format_grouped(frame.files)} files · ", tui.Style { foreground: p.dim })
-                    v.span("${format_grouped(frame.loc)} loc", tui.Style { bold: true, foreground: p.bright })
-                    v.span(" (+${frame.added_lines} -${frame.deleted_lines})", tui.Style { foreground: p.accent })
-                }
+                draw_stat_line(mut v, frame, p)
             }
             .None => {
                 v.text("no commits in this range — press q to quit", tui.TextOptions {})
             }
         }
-        v.row(tui.Box { gap: 2 }) { mut v =>
-            v.col(tui.Box { width: tui.Sizing.fixed((left_w - 2).to_u16()), border: tui.Border.Rounded, border_color: p.dim, padding: .all(1), clip: true }) { mut v =>
-                v.rich(tui.TextOptions {}) { mut v =>
-                    v.span("loc ▲", tui.Style { foreground: p.dim })
-                    v.span("\n", tui.Style {})
-                }
-                draw_chart(plot, s, mut v)
-                v.text(scrub_text(s.frames.len(), s.idx, plot.cols), tui.TextOptions { foreground: p.accent })
-                let .Some(first) = s.frames.get_view(0) else { return }
-                let .Some(last) = s.frames.get_view(s.frames.len() - 1) else { return }
-                v.rich(tui.TextOptions {}) { mut v =>
-                    v.span(bloodline.output.format_date(first.timestamp), tui.Style { foreground: p.dim })
-                    for _ in 0..(plot.cols - 24) {
-                        v.span(" ", tui.Style {})
-                    }
-                    v.span(bloodline.output.format_date(last.timestamp), tui.Style { foreground: p.dim })
-                }
+        v.row(tui.Box { gap: 2, width: tui.Sizing.Fill, height: tui.Sizing.Fill }) { mut v =>
+            v.col(chart_box(mut v)) { mut v =>
+                v.text("loc ▲", tui.TextOptions { foreground: p.dim })
+                draw_chart_panel(mut v, s, plot, p)
             }
-            v.col(tui.Box { width: tui.Sizing.fixed((right_w - 2).to_u16()), border: tui.Border.Rounded, border_color: p.dim, padding: .all(1), clip: true }) { mut v =>
-                match s.frames.get_view(s.idx) {
-                    .Some(frame) => {
-                        v.text("current", tui.TextOptions { bold: true, foreground: p.bright })
-                        shares_block(mut v, "by directory", frame.by_dir, 5)
-                        shares_block(mut v, "by extension", frame.by_ext, 5)
-                        shares_block(mut v, "by author", frame.by_author, 3)
-                    }
-                    .None => {
-                        v.text("—", tui.TextOptions {})
-                    }
-                }
+            v.col(current_box(mut v, right_w.to_u16())) { mut v =>
+                draw_current_panel(mut v, s, bar_cols, p)
             }
         }
-        v.text("space play/pause · n/p step · q quit", tui.TextOptions { dim: true })
-    }
-}
-
-fn shares_block(mut v: tui.View<Msg>, label: str, shares: Vec<bloodline.timeline.Share>, limit: u64) {
-    let p = pal()
-    v.text(label, tui.TextOptions { bold: true, foreground: p.bright })
-    if shares.len() == 0 {
-        v.text("  (none)", tui.TextOptions { dim: true })
-        return
-    }
-    let _ = shares_text(shares, limit)
-    // Right panel content is 30 cells: 1 lead + 10 key + 2 gap + bar + 1 +
-    // 6 loc digits. Cap the bar so the row can never overflow (ellipsis).
-    let max_loc = shares[0].loc
-    let shown = if limit < shares.len() { limit } else { shares.len() }
-    for i in 0..shown {
-        let .Some(share) = shares.get_view(i) else { continue }
-        let key = if share.key == "" { "(root)" } else { share.key }
-        let bar_len = if max_loc == 0 { 0 } else { share.loc * 9 / max_loc }
-        let loc_text = format_grouped(share.loc)
-        v.rich(tui.TextOptions {}) { mut v =>
-            let pad = if key.len() < 10 { 10 - key.len() } else { 0 }
-            v.span(" ${key}", tui.Style { foreground: p.dim })
-            for _ in 0..pad {
-                v.span(" ", tui.Style {})
-            }
-            for _ in 0..bar_len {
-                v.span("█", tui.Style { foreground: p.accent })
-            }
-            v.span(" ${loc_text}", tui.Style { bold: true, foreground: p.bright })
-            v.span("\n", tui.Style {})
-        }
+        let hints: Vec<tui.kit.KeyHint> = [
+            tui.kit.KeyHint { key: "space", label: "play/pause" },
+            tui.kit.KeyHint { key: "n/p", label: "step" },
+            tui.kit.KeyHint { key: "q", label: "quit" },
+        ]
+        tui.kit.key_hints(mut v, "hints", hints)
     }
 }
 
@@ -567,4 +678,39 @@ test "draw shows the current frame in the headless harness" {
     assert app.contains("bloodline — demo")
     assert app.contains("grow")
     assert app.contains("loc")
+}
+
+test "draw survives a tiny terminal and empty frames" {
+    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0 }
+    let app = tui.TestApp.new<Msg>(40, 12)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("bloodline — demo")
+    let empty = State { title: "empty", frames: [], idx: 0, playing: false, tick: 0 }
+    let app2 = tui.TestApp.new<Msg>(100, 30)
+    app2.draw { mut v => draw(empty, mut v) }
+    assert app2.contains("no commits in this range")
+}
+
+test "draw clamps share keys to the panel width" {
+    // A root-level file has no directory bucket, and a long author name must
+    // be truncated instead of overflowing the right panel.
+    let facts: Vec<bloodline.timeline.CommitFacts> = [
+        bloodline.timeline.CommitFacts {
+            oid: "ccc333",
+            timestamp: 1709200800,
+            author: "Maximilian Robespierre de Saint-Just",
+            author_email: "",
+            summary: "root file",
+            changes: [bloodline.timeline.Change { path: "a.txt", kind: .Added, new_lines: 40 }],
+        },
+    ]
+    let frames = bloodline.timeline.build_from([], "", facts, 1)
+    let state = State { title: "demo", frames, idx: 0, playing: false, tick: 0 }
+    let app = tui.TestApp.new<Msg>(88, 30)
+    app.draw { mut v => draw(state, mut v) }
+    let text = app.text()
+    let marker = text.find("by author") ?? 0
+    let panel = if marker < text.len() { text[marker..text.len()].clone() } else { "" }
+    assert panel.contains("Maximilia…")
+    assert !panel.contains("Robespierre")
 }

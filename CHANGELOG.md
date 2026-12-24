@@ -36,4 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reproducible with `tools/record-demo-gif.sh`), plus release workflow
   building tagged Linux binaries with checksums.
 
+### Changed
+
+- Player visual redesign (`bloodline.player`): the two panels now use
+  rounded theme borders that fill the terminal, the share bars gained a
+  faint `░` track and a fixed-width key column (keys truncate with `…`
+  instead of overflowing), the top share row is emphasized, the churn
+  delta reads in a blue secondary, and the footer is a themed
+  `tui.kit.key_hints` row. Re-recorded `docs/assets/demo.gif`.
+
 [Unreleased]: https://github.com/kill74/bloodline/compare/v0.1.0...HEAD
