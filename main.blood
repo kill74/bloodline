@@ -20,6 +20,8 @@ pub struct Cli {
     export: str,
     @cli.Command(value_name: "REV", help: "Print the frame at REV and exit", default: "")
     snapshot: str,
+    @cli.Command(help: "Replay a bundled sample history (no repository needed; combines with --stats/--export)")
+    demo: bool,
 }
 
 fn load_or_report(
@@ -122,14 +124,34 @@ fn run(cli: Cli) -> u8 needs {
     let modes: u64 = (if cli.stats { 1 } else { 0 })
         + (if cli.export == "" { 0 } else { 1 })
         + (if cli.snapshot == "" { 0 } else { 1 })
-    if cli.path.len() > 1 || modes > 1 {
+    if cli.path.len() > 1 || modes > 1 || (cli.demo && cli.path.len() > 0) {
         std.sys.Stdio.eprintln("bloodline: expected at most one path and one mode (--stats, --export, --snapshot)")
         std.sys.Stdio.eprintln("try 'bloodline --help'")
         return 2
     }
-    let repo_path = if cli.path.len() == 1 { cli.path[0].clone() } else { "." }
-    let rev = if cli.snapshot == "" { cli.rev.clone() } else { cli.snapshot.clone() }
-    let loaded = load_or_report(repo_path, rev, !cli.all_parents, cli.max_commits)?
+    let repo_path = if cli.demo {
+        "demo (bundled sample)"
+    } else if cli.path.len() == 1 {
+        cli.path[0].clone()
+    } else {
+        "."
+    }
+    let rev = if cli.demo {
+        "demo"
+    } else if cli.snapshot == "" {
+        cli.rev.clone()
+    } else {
+        cli.snapshot.clone()
+    }
+    let loaded: Option<gitsource.Loaded> = if cli.demo {
+        .Some(gitsource.Loaded {
+            baseline: [],
+            baseline_author: "",
+            facts: demo.facts(),
+        })
+    } else {
+        load_or_report(repo_path, rev, !cli.all_parents, cli.max_commits)?
+    }
     let .Some(loaded) = loaded else { return 1 }
     let frames = timeline.build_from(
         loaded.baseline,
@@ -169,8 +191,12 @@ fn run(cli: Cli) -> u8 needs {
     } else if cli.stats {
         std.sys.Stdio.write_out(output.stats_text(meta, frames))?
         0
-    } else {
+    } else if std.sys.Stdio.is_tty(1) {
         player.play(move repo_path, move frames)
+    } else {
+        // Piped stdout: compact text instead of a terminal UI that cannot run.
+        std.sys.Stdio.write_out(output.stats_text(meta, frames))?
+        0
     }
 }
 

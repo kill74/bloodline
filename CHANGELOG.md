@@ -28,5 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chart, scrubber, current-frame breakdowns, and controls (buttons,
   space/n/p/q keys) driven by a forked ticker task over a wake channel.
   Headless-tested with `tui.TestApp` and pty-smoke-tested end-to-end.
+- `--demo`: replay a bundled, deterministic 60-commit sample history
+  (composes with `--stats`/`--export`/`--snapshot`).
+- Piped stdout in player mode falls back to the compact stats summary
+  instead of a terminal UI that cannot run.
 
 [Unreleased]: https://github.com/kill74/bloodline/compare/v0.1.0...HEAD

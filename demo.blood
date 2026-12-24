@@ -1,0 +1,128 @@
+namespace bloodline.demo
+
+/// Deterministic pseudo-random generator (Park–Miller): the same seed always
+/// produces the same sample history, so `--demo` is reproducible everywhere.
+priv fn next_rand(state: u64) -> u64 {
+    (state * 48271) % 2147483647
+}
+
+/// A bundled sample history for `--demo`: sixty commits over roughly two
+/// years, built by a seeded generator (no repository needed to try the app).
+pub fn facts() -> Vec<bloodline.timeline.CommitFacts> {
+    let paths = [
+        "src/main.blood",
+        "src/cli.blood",
+        "src/lexer.blood",
+        "src/parser.blood",
+        "src/ui/app.blood",
+        "src/ui/theme.blood",
+        "src/net/http.blood",
+        "tests/parser_tests.blood",
+        "tests/ui_tests.blood",
+        "docs/guide.md",
+        "docs/tutorial.md",
+        "examples/hello.blood",
+        "examples/game.blood",
+        "README.md",
+    ]
+    let authors = ["Ada Lovelace", "Grace Hopper", "Alan Kay"]
+    let summaries = [
+        "add lexer rule for lifetimes",
+        "fix parser precedence edge case",
+        "grow the ui widget kit",
+        "http client: stream response bodies",
+        "tests for the parser combinators",
+        "docs: tutorial through chapter three",
+        "perf: reuse the token slab",
+        "rename tokens for clarity",
+        "handle empty programs gracefully",
+        "example: a tiny platformer",
+        "theme tokens for dark mode",
+        "checkpoint before the refactor",
+    ]
+    let lines: Map<str, u64> = Map.new()
+    let out: Vec<bloodline.timeline.CommitFacts> = []
+    let state: u64 = 123456789
+    let timestamp: i64 = 1672531200
+    for i in 0..60u64 {
+        state = next_rand(state)
+        timestamp += (((state % 20) + 5) * 86400).to_i64()
+        let author = authors[state % 3].clone()
+        let summary = summaries[state % 12].clone()
+        let changes: Vec<bloodline.timeline.Change> = []
+        let change_count = 1 + state % 3
+        for _ in 0..change_count {
+            state = next_rand(state)
+            let path = paths[state % 14].clone()
+            let current = lines.get_cloned(path.clone()) ?? 0
+            if current == 0 {
+                let added = 20 + state % 180
+                lines.insert(move path.clone(), added)
+                changes.push(bloodline.timeline.Change {
+                    path,
+                    kind: .Added,
+                    new_lines: added,
+                })
+            } else if state % 11 == 0 {
+                lines.remove(path.clone())
+                changes.push(bloodline.timeline.Change {
+                    path,
+                    kind: .Deleted,
+                    new_lines: 0,
+                })
+            } else {
+                let grown = current + 5 + state % 120
+                lines.insert(move path.clone(), grown)
+                changes.push(bloodline.timeline.Change {
+                    path,
+                    kind: .Modified,
+                    new_lines: grown,
+                })
+            }
+        }
+        if i == 42 {
+            // The big refactor: two files fold into one.
+            let folded_a = lines.get_cloned("src/lexer.blood") ?? 0
+            let folded_b = lines.get_cloned("src/parser.blood") ?? 0
+            lines.remove("src/parser.blood")
+            changes.push(bloodline.timeline.Change {
+                path: "src/parser.blood",
+                kind: .Deleted,
+                new_lines: 0,
+            })
+            let merged = folded_a + folded_b
+            lines.insert("src/lexer.blood", merged)
+            changes.push(bloodline.timeline.Change {
+                path: "src/lexer.blood",
+                kind: .Modified,
+                new_lines: merged,
+            })
+        }
+        let final_summary = if i == 42 {
+            "refactor: fold parser into lexer"
+        } else {
+            summary
+        }
+        out.push(bloodline.timeline.CommitFacts {
+            oid: "demo${i}-deadbeef",
+            timestamp,
+            author,
+            author_email: "",
+            summary: final_summary,
+            changes,
+        })
+    }
+    out
+}
+
+test "demo history is deterministic, dated, and grows" {
+    let first = facts()
+    let second = facts()
+    assert first.len() == 60
+    assert first == second
+    let frames = bloodline.timeline.build_from([], "", first, 1)
+    assert frames.len() == 60
+    assert frames[59].timestamp > frames[0].timestamp
+    assert frames[59].loc > frames[0].loc
+    assert frames[59].files >= 5
+}
