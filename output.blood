@@ -21,7 +21,9 @@ pub fn format_date(timestamp: i64) -> str {
     let days = if timestamp >= 0 {
         timestamp / 86400
     } else {
-        -(((-timestamp) + 86399) / 86400)
+        // Negation and subtraction would trap for i64::MIN, so use the
+        // non-overflowing identity: days = ~timestamp / 86400 - 1.
+        ~timestamp / 86400 - 1
     }
     let z = days + 719468
     let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
@@ -223,7 +225,9 @@ pub fn stats_text(meta: Meta, frames: Vec<bloodline.timeline.Frame>) -> str {
 
 /// Full dump of one frame (used by `--snapshot`).
 pub fn frame_text(frame: bloodline.timeline.Frame) -> str {
-    let out = "commit ${frame.oid[0..7]} ${frame.oid}\n"
+    // Short oids (fewer than 7 chars) print whole instead of trapping.
+    let short = if frame.oid.len() > 7 { frame.oid[0..7] } else { frame.oid }
+    let out = "commit ${short} ${frame.oid}\n"
     out.push("date: ${format_date(frame.timestamp)} (${frame.timestamp})\n")
     out.push("author: ${frame.author}\n")
     out.push("summary: ${frame.summary}\n")
@@ -269,4 +273,25 @@ test "export_json escapes strings and stamps frames" {
 test "stats_text handles empty and non-empty timelines" {
     let meta = Meta { repo: "demo", rev: "HEAD", commits: 0 }
     assert stats_text(meta, []).contains("no commits")
+}
+
+test "frame_text survives a short oid" {
+    // `oid[0..7]` would slice out of bounds on an oid shorter than 7 bytes.
+    let frame = bloodline.timeline.Frame {
+        oid: "ab",
+        timestamp: 1704103200,
+        author: "Ada",
+        summary: "short oid",
+        files: 1,
+        loc: 2,
+        added_lines: 2,
+        deleted_lines: 0,
+        changed_files: 1,
+        by_dir: [],
+        by_ext: [],
+        by_author: [],
+    }
+    let text = frame_text(frame)
+    assert text.contains("ab")
+    assert text.contains("short oid")
 }

@@ -427,12 +427,15 @@ fn draw(s: State, mut v: tui.View<Msg>) {
     let rows = v.height().to_u64()
     // Right panel is a fixed 34-cell card (border + padding included) so the
     // share rows below can budget their cells; the chart takes the rest.
+    // Narrow terminals (cols <= 60) get a proportional right panel; keep its
+    // inner width non-negative so the subtractions below cannot underflow.
     let right_w: u64 = if cols > 60 { 34 } else { cols / 3 }
-    let right_inner = right_w - 4
+    let right_inner = if right_w > 4 { right_w - 4 } else { 0 }
     // Share rows are `1 + 10 + 2 + bar + 1 + 6` cells wide, so the bar gets
     // whatever is left after the key column and the loc column.
     let bar_cols: u64 = if right_inner > 22 { right_inner - 22 } else { 1 }
-    // Outer padding (1 each side) + row gap (2).
+    // Outer padding (1 each side) + row gap (2). At tiny widths the right
+    // panel alone would eat everything, so `cols / 2` splits the remainder.
     let left_w: u64 = if cols > right_w + 4 { cols - right_w - 4 } else { cols / 2 }
     let chart_rows: u64 = if rows > 12 { rows - 10 } else { rows / 2 }
     // Plot sits inside the left panel: border (2) + padding (2) + axis label (8).

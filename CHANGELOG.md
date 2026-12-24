@@ -45,4 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delta reads in a blue secondary, and the footer is a themed
   `tui.kit.key_hints` row. Re-recorded `docs/assets/demo.gif`.
 
+### Fixed
+
+- `player.draw` no longer traps with `integer_overflow` on narrow terminals:
+  the right-panel inner width (`right_w - 4`) and the left-panel remainder
+  (`cols - right_w - 4`) are now floored at zero for `cols <= 9`, where the
+  old unsigned subtractions wrapped the checked-trap arithmetic (regression
+  test sweeps widths 1–25 and 1–2 row grids through `tui.TestApp`).
+- `output.format_date` no longer traps for `timestamp == i64::MIN`: the
+  pre-1970 floor-day division negated the timestamp, which overflows for the
+  most negative `i64`; it now uses the non-overflowing identity
+  `~timestamp / 86400 - 1`.
+- `output.frame_text` no longer traps on oids shorter than 7 characters:
+  the `oid[0..7]` prefix slice is replaced by a length-guarded slice that
+  prints short oids whole.
+
 [Unreleased]: https://github.com/kill74/bloodline/compare/v0.1.0...HEAD
