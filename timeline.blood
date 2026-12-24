@@ -1,0 +1,347 @@
+namespace bloodline.timeline
+
+/// Kind of change applied to one path by one commit.
+@derive(Copy, Eq)
+pub enum ChangeKind { Added, Deleted, Modified, TypeChanged }
+
+/// One path-level change. `new_lines` is the line count of the new blob
+/// (0 for deletions), precomputed by the source layer so this core stays pure.
+@derive(Eq)
+pub struct Change {
+    pub path: str
+    pub kind: ChangeKind
+    pub new_lines: u64
+}
+
+/// Everything the pure core needs to know about one commit.
+/// A source layer (see `gitsource`) turns real repositories into these.
+@derive(Eq)
+pub struct CommitFacts {
+    pub oid: str
+    pub timestamp: i64
+    pub author: str
+    pub author_email: str
+    pub summary: str
+    pub changes: Vec<Change>
+}
+
+/// One bucket of a per-frame breakdown (directory, extension, or author).
+@derive(Eq)
+pub struct Share {
+    pub key: str
+    pub files: u64
+    pub loc: u64
+}
+
+/// Cumulative repository state immediately after one emitted commit,
+/// plus that commit's own churn.
+@derive(Eq)
+pub struct Frame {
+    pub oid: str
+    pub timestamp: i64
+    pub author: str
+    pub summary: str
+    pub files: u64
+    pub loc: u64
+    pub added_lines: u64
+    pub deleted_lines: u64
+    pub changed_files: u64
+    pub by_dir: Vec<Share>
+    pub by_ext: Vec<Share>
+    pub by_author: Vec<Share>
+}
+
+/// Count lines by scanning bytes for `\n` (plus a trailing partial line).
+/// Byte-based on purpose: binary blobs cannot fail this the way a UTF-8
+/// decode would.
+pub fn count_lines(data: [u8]) -> u64 {
+    let lines: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == '\n' {
+            lines += 1
+        }
+    }
+    if data.len() > 0 && data[data.len() - 1] != '\n' {
+        lines += 1
+    }
+    lines
+}
+
+/// Top-level directory of `path`, or `""` for files at the repository root.
+pub fn dir_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() < 2 {
+        return ""
+    }
+    parts[0].clone()
+}
+
+/// Extension of `path` (text after the last dot of the final component),
+/// or `""` when there is none. Dotfiles like `.gitignore` have no extension.
+pub fn ext_of(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() < 2 {
+        return ""
+    }
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() == 2 && parts[0].clone() == "" {
+        return ""
+    }
+    if last.contains("/") {
+        return ""
+    }
+    last
+}
+
+@derive(Copy)
+priv struct Acc {
+    priv files: u64 = 0
+    priv loc: u64 = 0
+}
+
+fn acc_add(mut accs: Map<str, Acc>, key: str, lines: u64) {
+    let cur = accs.get_cloned(key) ?? Acc {}
+    let next = Acc { files: cur.files + 1, loc: cur.loc + lines }
+    accs.insert(move key.clone(), next)
+}
+
+fn shares_of(accs: Map<str, Acc>) -> Vec<Share> {
+    let out: Vec<Share> = []
+    for key in accs.keys_view() {
+        let acc = accs.get_cloned(key.clone()) ?? Acc {}
+        out.push(Share { key: key.clone(), files: acc.files, loc: acc.loc })
+    }
+    out.sort_by { a, b =>
+        match b.loc.cmp(a.loc) {
+            .Equal => a.key.cmp(b.key)
+            other => other
+        }
+    }
+    out
+}
+
+fn apply(
+    mut file_lines: Map<str, u64>,
+    mut file_author: Map<str, str>,
+    changes: Vec<Change>,
+    author: str,
+) -> (u64, u64) {
+    let added: u64 = 0
+    let deleted: u64 = 0
+    for ch in changes {
+        let old_lines = file_lines.get_cloned(ch.path) ?? 0
+        if ch.kind is .Deleted {
+            if ch.new_lines > old_lines {
+                deleted += ch.new_lines - old_lines
+            }
+            if old_lines > ch.new_lines {
+                deleted += old_lines - ch.new_lines
+            }
+            file_lines.remove(ch.path)
+            file_author.remove(ch.path)
+        } else {
+            if ch.new_lines > old_lines {
+                added += ch.new_lines - old_lines
+            }
+            if old_lines > ch.new_lines {
+                deleted += old_lines - ch.new_lines
+            }
+            file_lines.insert(move ch.path.clone(), ch.new_lines)
+            file_author.insert(move ch.path.clone(), move author.clone())
+        }
+    }
+    (added, deleted)
+}
+
+fn snapshot(
+    file_lines: Map<str, u64>,
+    file_author: Map<str, str>,
+    facts: CommitFacts,
+    added: u64,
+    deleted: u64,
+) -> Frame {
+    let by_dir: Map<str, Acc> = Map.new()
+    let by_ext: Map<str, Acc> = Map.new()
+    let by_author: Map<str, Acc> = Map.new()
+    let loc: u64 = 0
+    for path in file_lines.keys_view() {
+        let lines = file_lines.get_cloned(path.clone()) ?? 0
+        loc += lines
+        acc_add(mut by_dir, dir_of(path), lines)
+        acc_add(mut by_ext, ext_of(path), lines)
+        let author = file_author.get_cloned(path) ?? ""
+        acc_add(mut by_author, author, lines)
+    }
+    Frame {
+        oid: facts.oid.clone(),
+        timestamp: facts.timestamp,
+        author: facts.author.clone(),
+        summary: facts.summary.clone(),
+        files: file_lines.len(),
+        loc,
+        added_lines: added,
+        deleted_lines: deleted,
+        changed_files: facts.changes.len(),
+        by_dir: shares_of(by_dir),
+        by_ext: shares_of(by_ext),
+        by_author: shares_of(by_author),
+    }
+}
+
+/// Fold `facts` (oldest first) into timeline frames. Every fact is applied
+/// to the running state — `stride` only thins *emitted* frames (every
+/// `stride`-th fact, plus always the last), so LOC stays exact at any stride.
+/// `baseline` changes (and their author) seed the state before the first
+/// fact without emitting a frame; pass `[]` and `""` for full histories.
+pub fn build_from(
+    baseline: Vec<Change>,
+    baseline_author: str,
+    facts: Vec<CommitFacts>,
+    stride: u64,
+) -> Vec<Frame> {
+    let step = if stride == 0 { 1 } else { stride }
+    let file_lines: Map<str, u64> = Map.new()
+    let file_author: Map<str, str> = Map.new()
+    apply(mut file_lines, mut file_author, baseline, baseline_author)
+    let frames: Vec<Frame> = []
+    let total = facts.len()
+    for i in 0..total {
+        let .Some(fact) = facts.get_view(i) else { continue }
+        let (added, deleted) = apply(
+            mut file_lines,
+            mut file_author,
+            fact.changes.clone(),
+            fact.author.clone(),
+        )
+        let emit = (i + 1) % step == 0 || i == total - 1
+        if emit {
+            frames.push(snapshot(file_lines, file_author, fact, added, deleted))
+        }
+    }
+    frames
+}
+
+/// Fold a full history (no baseline) into timeline frames.
+pub fn build(facts: Vec<CommitFacts>, stride: u64) -> Vec<Frame> {
+    build_from([], "", facts, stride)
+}
+
+test "count_lines handles empty, partial, and terminated files" {
+    assert count_lines(std.bytes.of_str("")) == 0
+    assert count_lines(std.bytes.of_str("a")) == 1
+    assert count_lines(std.bytes.of_str("a\n")) == 1
+    assert count_lines(std.bytes.of_str("a\nb\nc")) == 3
+    assert count_lines(std.bytes.of_str("\n")) == 1
+}
+
+test "dir_of and ext_of classify paths" {
+    assert dir_of("a.txt") == ""
+    assert dir_of("src/main.rs") == "src"
+    assert dir_of("src/ui/app.blood") == "src"
+    assert ext_of("a.txt") == "txt"
+    assert ext_of("src/main.rs") == "rs"
+    assert ext_of("archive.tar.gz") == "gz"
+    assert ext_of(".gitignore") == ""
+    assert ext_of("Makefile") == ""
+    assert ext_of("my.dir/file") == ""
+}
+
+priv fn fact(oid: str, author: str, changes: Vec<Change>) -> CommitFacts {
+    CommitFacts {
+        oid: oid.clone(),
+        timestamp: 1700000000,
+        author: author.clone(),
+        author_email: "",
+        summary: "commit ${oid}",
+        changes: changes.clone(),
+    }
+}
+
+test "build tracks totals, churn, and breakdowns across commits" {
+    let facts: Vec<CommitFacts> = [
+        fact("c1", "Ada", [
+            Change { path: "a.txt", kind: .Added, new_lines: 2 },
+            Change { path: "src/main.rs", kind: .Added, new_lines: 1 },
+        ]),
+        fact("c2", "Grace", [
+            Change { path: "a.txt", kind: .Modified, new_lines: 3 },
+            Change { path: "src/lib.rs", kind: .Added, new_lines: 4 },
+        ]),
+        fact("c3", "Ada", [
+            Change { path: "a.txt", kind: .Deleted, new_lines: 0 },
+            Change { path: "src/main.rs", kind: .Modified, new_lines: 5 },
+        ]),
+    ]
+    let frames = build(facts, 1)
+    assert frames.len() == 3
+    assert frames[0].files == 2 && frames[0].loc == 3
+    assert frames[0].added_lines == 3 && frames[0].deleted_lines == 0
+    assert frames[1].files == 3 && frames[1].loc == 8
+    assert frames[1].added_lines == 5 && frames[1].deleted_lines == 0
+    assert frames[2].files == 2 && frames[2].loc == 9
+    assert frames[2].added_lines == 4 && frames[2].deleted_lines == 3
+    assert frames[2].by_dir.len() == 1
+    assert frames[2].by_dir[0].key == "src" && frames[2].by_dir[0].loc == 9
+    assert frames[2].by_ext.len() == 1 && frames[2].by_ext[0].key == "rs"
+    assert frames[2].by_author.len() == 2
+    assert frames[2].by_author[0].key == "Ada" && frames[2].by_author[0].loc == 5
+    assert frames[2].by_author[1].key == "Grace" && frames[2].by_author[1].loc == 4
+}
+
+test "build stride emits every Nth frame plus the last, staying exact" {
+    let facts: Vec<CommitFacts> = [
+        fact("c1", "Ada", [Change { path: "a.txt", kind: .Added, new_lines: 1 }]),
+        fact("c2", "Ada", [Change { path: "a.txt", kind: .Modified, new_lines: 2 }]),
+        fact("c3", "Ada", [Change { path: "a.txt", kind: .Modified, new_lines: 3 }]),
+    ]
+    let frames = build(facts, 2)
+    assert frames.len() == 2
+    assert frames[0].oid == "c2" && frames[0].loc == 2
+    assert frames[1].oid == "c3" && frames[1].loc == 3
+}
+
+test "build invariants hold for generated histories" {
+    let paths = ["a.txt", "src/main.rs", "src/lib.rs", "docs/readme.md", "x"]
+    let authors = ["Ada", "Grace", "Linus"]
+    let facts: Vec<CommitFacts> = []
+    let state: u64 = 42
+    for i in 0..60u64 {
+        state = (state * 48271) % 2147483647
+        let pick = state % 8
+        let path = paths[state % 5].clone()
+        let lines = (state / 8) % 50
+        let kind: ChangeKind = match pick {
+            0 => .Deleted,
+            1 => .TypeChanged,
+            2 | 3 => .Added,
+            _ => .Modified,
+        }
+        facts.push(fact(
+            "g${i}",
+            authors[state % 3],
+            [Change { path, kind, new_lines: if kind is .Deleted { 0 } else { lines } }],
+        ))
+    }
+    let frames = build(facts, 3)
+    assert frames.len() == 20
+    for frame in frames.view_of() {
+        let dir_files: u64 = 0
+        let dir_loc: u64 = 0
+        for share in frame.by_dir.view_of() {
+            dir_files += share.files
+            dir_loc += share.loc
+        }
+        assert dir_files == frame.files
+        assert dir_loc == frame.loc
+        let ext_loc: u64 = 0
+        for share in frame.by_ext.view_of() {
+            ext_loc += share.loc
+        }
+        assert ext_loc == frame.loc
+        let author_loc: u64 = 0
+        for share in frame.by_author.view_of() {
+            author_loc += share.loc
+        }
+        assert author_loc == frame.loc
+    }
+}

@@ -13,5 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependencies: Blood `git` and `tui` packages (locked in `package.lock`).
 - Spike verifying `pkg/git` walk/diff/blob APIs end-to-end; findings in
   `docs/spike-pkg-git.md`.
+- Pure timeline core (`bloodline.timeline`): incremental LOC/file tracking
+  with per-directory, per-extension, and per-author breakdowns, churn,
+  stride sampling, and invariant tests over generated histories.
 
 [Unreleased]: https://github.com/kill74/bloodline/compare/v0.1.0...HEAD
