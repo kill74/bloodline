@@ -1,0 +1,11 @@
+.blood/
+.bloodline-cache/
+*.timelapse.json
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bloodline
