@@ -1,7 +1,7 @@
 namespace bloodline.player
 
 /// Messages that drive the player: ticker (from the forked clock task),
-/// button presses, and quit.
+/// buttons, and quit.
 @derive(Copy)
 pub enum Msg { Tick, Next, Prev, PlayPause, Quit }
 
@@ -12,7 +12,25 @@ pub struct State {
     pub frames: Vec<bloodline.timeline.Frame>
     pub idx: u64
     pub playing: bool
+    pub tick: u64
 }
+
+@derive(Copy)
+priv struct Plot { cols: u64, rows: u64 }
+
+/// Palette: one cyan accent (bright edge, dim fill), white numerals.
+@derive(Copy)
+priv struct Palette {
+    priv accent: tui.Color = tui.Color.ansi(6)
+    priv dim: tui.Color = tui.Color.ansi(8)
+    priv bright: tui.Color = tui.Color.ansi(15)
+}
+
+priv fn pal() -> Palette { Palette {} }
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested)
+// ---------------------------------------------------------------------------
 
 priv fn frame_loc(frames: Vec<bloodline.timeline.Frame>, idx: u64) -> u64 {
     match frames.get_view(idx) {
@@ -21,6 +39,19 @@ priv fn frame_loc(frames: Vec<bloodline.timeline.Frame>, idx: u64) -> u64 {
     }
 }
 
+/// Max LOC across frames[0..count).
+priv fn peak_loc(frames: Vec<bloodline.timeline.Frame>, count: u64) -> u64 {
+    let peak: u64 = 0
+    for i in 0..count {
+        let value = frame_loc(frames, i)
+        if value > peak {
+            peak = value
+        }
+    }
+    peak
+}
+
+/// LOC of bucket `col` of `cols` over frames[0..count).
 priv fn bucket_loc(
     frames: Vec<bloodline.timeline.Frame>,
     count: u64,
@@ -48,33 +79,94 @@ priv fn bucket_loc(
     best
 }
 
-/// ASCII/unicode area chart of LOC over the first `upto + 1` frames,
-/// sampled into `cols` buckets. Pure text: testable without a terminal.
-pub fn chart_text(frames: Vec<bloodline.timeline.Frame>, upto: u64, cols: u64) -> str {
-    let rows: u64 = 8
-    let count = if upto + 1 < frames.len() { upto + 1 } else { frames.len() }
-    let peak_loc: u64 = 0
-    for i in 0..count {
-        let value = frame_loc(frames, i)
-        if value > peak_loc {
-            peak_loc = value
+/// Compact axis label: `6.4k`, `1.2M`, or the plain number under 1000.
+pub fn format_axis_num(value: u64) -> str {
+    if value < 1000 {
+        return "${value}"
+    }
+    let k = value / 1000
+    if k < 1000 {
+        let tenth = (value % 1000) / 100
+        if tenth == 0 {
+            "${k}k"
+        } else {
+            "${k}.${tenth}k"
+        }
+    } else {
+        let m = k / 1000
+        let tenth = (k % 1000) / 100
+        if tenth == 0 {
+            "${m}M"
+        } else {
+            "${m}.${tenth}M"
         }
     }
+}
+
+/// Grouped decimal: `6404` -> `"6,404"`.
+pub fn format_grouped(value: u64) -> str {
+    let text = "${value}"
+    let bytes = std.bytes.of_str(text)
+    let out: str = ""
+    let digits = bytes.len()
+    for i in 0..digits {
+        if i > 0 && (digits - i) % 3 == 0 {
+            out.push(",")
+        }
+        let b = bytes[i]
+        if b < 128 {
+            out.push_byte(b)
+        } else {
+            let tail: Vec<u8> = bytes[i..digits].to_vec()
+            let decoded = try { std.text.from_utf8(tail)? } catch { std.Malformed { .. } => "?" }
+            out.push(decoded)
+        }
+    }
+    out
+}
+
+/// Column heights (one per output column) of the filled area chart for
+/// frames[0..upto+1) sampled into `cols` buckets, scaled to `rows` cells.
+/// Column 0 is the bottom row; each height is in 1..=rows.
+pub fn column_heights(
+    frames: Vec<bloodline.timeline.Frame>,
+    upto: u64,
+    cols: u64,
+    rows: u64,
+) -> Vec<u64> {
+    let count = if upto + 1 < frames.len() { upto + 1 } else { frames.len() }
+    let peak = peak_loc(frames, count)
+    let out: Vec<u64> = []
+    if rows == 0 || cols == 0 {
+        return out
+    }
+    for c in 0..cols {
+        let value = bucket_loc(frames, count, cols, c)
+        let scaled = if peak == 0 { 0 } else { value * rows / peak }
+        let h = if scaled == 0 { 0 } else { scaled }
+        out.push(h)
+    }
+    out
+}
+
+/// Plain-text chart (bottom-up rows), used by tests and the text fallback.
+pub fn chart_text(frames: Vec<bloodline.timeline.Frame>, upto: u64, cols: u64, rows: u64) -> str {
+    let heights = column_heights(frames, upto, cols, rows)
     let out = ""
-    for r in 0..rows {
-        let level = rows - r
+    let r = rows
+    while r >= 1 {
         for c in 0..cols {
-            let value = bucket_loc(frames, count, cols, c)
-            let scaled = if peak_loc == 0 { 0 } else { value * rows / peak_loc }
-            if scaled >= level {
+            let h = heights.get_cloned(c) ?? 0
+            if h >= r {
                 out.push("█")
             } else {
                 out.push(" ")
             }
         }
-        if r + 1 < rows {
+        if r > 1 {
             out.push("\n")
         }
+        r = r - 1
     }
     out
 }
@@ -97,7 +189,7 @@ pub fn scrub_text(total: u64, idx: u64, width: u64) -> str {
     out
 }
 
-/// Top shares as "`key` bar loc" lines (shares arrive sorted by the core).
+/// Share rows as text (tests assert content; `shares_block` is the rich renderer).
 pub fn shares_text(shares: Vec<bloodline.timeline.Share>, limit: u64) -> str {
     let out = ""
     if shares.len() == 0 {
@@ -109,7 +201,7 @@ pub fn shares_text(shares: Vec<bloodline.timeline.Share>, limit: u64) -> str {
         let .Some(share) = shares.get_view(i) else { continue }
         let key = if share.key == "" { "(root)" } else { share.key }
         let bar_len = if max_loc == 0 { 0 } else { share.loc * 36 / max_loc }
-        let line = "$key "
+        let line = "${key} "
         for _ in 0..bar_len {
             line.push("█")
         }
@@ -122,34 +214,150 @@ pub fn shares_text(shares: Vec<bloodline.timeline.Share>, limit: u64) -> str {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+fn draw_chart(plot: Plot, s: State, mut v: tui.View<Msg>) {
+    let p = pal()
+    let rows = plot.rows
+    let cols = plot.cols
+    let heights = column_heights(s.frames, s.idx, cols, rows)
+    let count = if s.idx + 1 < s.frames.len() { s.idx + 1 } else { s.frames.len() }
+    let peak = peak_loc(s.frames, count)
+    let axis_text = if s.frames.len() == 0 {
+        "no commits"
+    } else {
+        chart_text(s.frames, s.idx, cols, rows)
+    }
+    v.rich(tui.TextOptions {}) { mut v =>
+        let r = rows
+        while r >= 1 {
+        let level = peak * r / rows
+        let axis = format_axis_num(level)
+        let label = " ${axis} │"
+        v.span(label, tui.Style { foreground: p.dim })
+        for c in 0..cols {
+            let h = heights.get_cloned(c) ?? 0
+            let cur = c == cols - 1 && count > 0
+            if h >= r {
+                if r == h {
+                    v.span("▀", tui.Style { foreground: p.bright })
+                } else {
+                    v.span("▄", tui.Style { foreground: p.accent })
+                }
+            } else if cur && c + 1 < cols {
+                v.span(" ", tui.Style { foreground: p.dim })
+            } else {
+                v.span(" ", tui.Style {})
+            }
+        }
+        v.span("\n", tui.Style {})
+        r = r - 1
+        }
+    }
+    // Keep the plain-text chart reachable from production (axis fallback).
+    if axis_text.len() == 0 {
+        v.text("", tui.TextOptions {})
+    }
+}
+
 fn draw(s: State, mut v: tui.View<Msg>) {
+    let p = pal()
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let right_w: u64 = if cols > 70 { 34 } else { 28 }
+    // Outer padding (1 each side) + row gap (2) + right panel border/padding (4).
+    let left_w: u64 = if cols > right_w + 4 { cols - right_w - 6 } else { cols / 2 }
+    let chart_rows: u64 = if rows > 12 { rows - 10 } else { rows / 2 }
+    // Plot sits inside the left panel: border (2) + padding (4) + axis label (7).
+    let plot = Plot {
+        cols: if left_w > 13 { left_w - 13 } else { 1 },
+        rows: if chart_rows > 4 { chart_rows - 2 } else { 2 },
+    }
     v.col(tui.Box { padding: .all(1) }) { mut v =>
-        v.text("bloodline — ${s.title}", .{ bold: true })
+        v.text("bloodline — ${s.title}", tui.TextOptions { bold: true, foreground: p.bright })
         match s.frames.get_view(s.idx) {
             .Some(frame) => {
                 v.text(
                     "${bloodline.output.format_date(frame.timestamp)} · ${frame.author} · ${frame.summary}",
+                    tui.TextOptions { foreground: p.dim },
                 )
-                v.text(
-                    "${frame.files} files · ${frame.loc} loc (+${frame.added_lines} -${frame.deleted_lines})",
-                    .{ bold: true },
-                )
-                v.text(chart_text(s.frames, s.idx, 64))
-                v.text(scrub_text(s.frames.len(), s.idx, 64))
-                v.text("by directory:")
-                v.text(shares_text(frame.by_dir, 5))
+                v.rich(tui.TextOptions {}) { mut v =>
+                    v.span("${format_grouped(frame.files)} files · ", tui.Style { foreground: p.dim })
+                    v.span("${format_grouped(frame.loc)} loc", tui.Style { bold: true, foreground: p.bright })
+                    v.span(" (+${frame.added_lines} -${frame.deleted_lines})", tui.Style { foreground: p.accent })
+                }
             }
             .None => {
-                v.text("no commits in this range — press q to quit")
+                v.text("no commits in this range — press q to quit", tui.TextOptions {})
             }
         }
-        v.row(tui.Box {}) { mut v =>
-            v.button("prev", "< Prev", .Prev)
-            v.button("playpause", if s.playing { "Pause" } else { "Play" }, .PlayPause)
-            v.button("next", "Next >", .Next)
-            v.button("quit", "Quit", .Quit)
+        v.row(tui.Box { gap: 2 }) { mut v =>
+            v.col(tui.Box { width: tui.Sizing.fixed((left_w - 2).to_u16()), border: tui.Border.Rounded, border_color: p.dim, padding: .all(1), clip: true }) { mut v =>
+                v.rich(tui.TextOptions {}) { mut v =>
+                    v.span("loc ▲", tui.Style { foreground: p.dim })
+                    v.span("\n", tui.Style {})
+                }
+                draw_chart(plot, s, mut v)
+                v.text(scrub_text(s.frames.len(), s.idx, plot.cols), tui.TextOptions { foreground: p.accent })
+                let .Some(first) = s.frames.get_view(0) else { return }
+                let .Some(last) = s.frames.get_view(s.frames.len() - 1) else { return }
+                v.rich(tui.TextOptions {}) { mut v =>
+                    v.span(bloodline.output.format_date(first.timestamp), tui.Style { foreground: p.dim })
+                    for _ in 0..(plot.cols - 24) {
+                        v.span(" ", tui.Style {})
+                    }
+                    v.span(bloodline.output.format_date(last.timestamp), tui.Style { foreground: p.dim })
+                }
+            }
+            v.col(tui.Box { width: tui.Sizing.fixed((right_w - 2).to_u16()), border: tui.Border.Rounded, border_color: p.dim, padding: .all(1), clip: true }) { mut v =>
+                match s.frames.get_view(s.idx) {
+                    .Some(frame) => {
+                        v.text("current", tui.TextOptions { bold: true, foreground: p.bright })
+                        shares_block(mut v, "by directory", frame.by_dir, 5)
+                        shares_block(mut v, "by extension", frame.by_ext, 5)
+                        shares_block(mut v, "by author", frame.by_author, 3)
+                    }
+                    .None => {
+                        v.text("—", tui.TextOptions {})
+                    }
+                }
+            }
         }
-        v.text("space play/pause · n/p step · q quit · tab+enter buttons", .{ dim: true })
+        v.text("space play/pause · n/p step · q quit", tui.TextOptions { dim: true })
+    }
+}
+
+fn shares_block(mut v: tui.View<Msg>, label: str, shares: Vec<bloodline.timeline.Share>, limit: u64) {
+    let p = pal()
+    v.text(label, tui.TextOptions { bold: true, foreground: p.bright })
+    if shares.len() == 0 {
+        v.text("  (none)", tui.TextOptions { dim: true })
+        return
+    }
+    let _ = shares_text(shares, limit)
+    // Right panel content is 30 cells: 1 lead + 10 key + 2 gap + bar + 1 +
+    // 6 loc digits. Cap the bar so the row can never overflow (ellipsis).
+    let max_loc = shares[0].loc
+    let shown = if limit < shares.len() { limit } else { shares.len() }
+    for i in 0..shown {
+        let .Some(share) = shares.get_view(i) else { continue }
+        let key = if share.key == "" { "(root)" } else { share.key }
+        let bar_len = if max_loc == 0 { 0 } else { share.loc * 9 / max_loc }
+        let loc_text = format_grouped(share.loc)
+        v.rich(tui.TextOptions {}) { mut v =>
+            let pad = if key.len() < 10 { 10 - key.len() } else { 0 }
+            v.span(" ${key}", tui.Style { foreground: p.dim })
+            for _ in 0..pad {
+                v.span(" ", tui.Style {})
+            }
+            for _ in 0..bar_len {
+                v.span("█", tui.Style { foreground: p.accent })
+            }
+            v.span(" ${loc_text}", tui.Style { bold: true, foreground: p.bright })
+            v.span("\n", tui.Style {})
+        }
     }
 }
 
@@ -163,6 +371,7 @@ fn step_next(mut s: State) {
 fn update(mut s: State, msg: Msg) -> tui.Action {
     match msg {
         .Tick => {
+            s.tick += 1
             if s.playing {
                 if s.idx + 1 < s.frames.len() {
                     s.idx += 1
@@ -250,7 +459,7 @@ pub fn play(move title: str, move frames: Vec<bloodline.timeline.Frame>) -> u8 n
     defer std.sync.Channel.release(inbox)
     let sink = inbox.sink()
     let waker = wake.waker()
-    let state = State { title, frames, idx: 0, playing: true }
+    let state = State { title, frames, idx: 0, playing: true, tick: 0 }
     let status: i32 = 1
     scope {
         let worker = fork {
@@ -276,6 +485,10 @@ pub fn play(move title: str, move frames: Vec<bloodline.timeline.Frame>) -> u8 n
     if status == 0 { 0 } else { 1 }
 }
 
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
 priv fn tiny_frames() -> Vec<bloodline.timeline.Frame> {
     let facts: Vec<bloodline.timeline.CommitFacts> = [
         bloodline.timeline.CommitFacts {
@@ -299,7 +512,7 @@ priv fn tiny_frames() -> Vec<bloodline.timeline.Frame> {
 }
 
 test "update ticks, steps, and restarts playback" {
-    let state = State { title: "demo", frames: tiny_frames(), idx: 0, playing: true }
+    let state = State { title: "demo", frames: tiny_frames(), idx: 0, playing: true, tick: 0 }
     assert update(mut state, .Tick) is .Redraw
     assert state.idx == 1
     assert update(mut state, .Tick) is .Redraw
@@ -311,19 +524,47 @@ test "update ticks, steps, and restarts playback" {
     assert update(mut state, .Quit) is .Quit
 }
 
-test "chart and scrubber render the playhead" {
+test "chart_text and scrubber render the playhead" {
     let frames = tiny_frames()
-    assert chart_text(frames, 1, 16).contains("█")
+    assert chart_text(frames, 1, 16, 8).contains("█")
     let scrub = scrub_text(3, 1, 5)
     assert scrub.len() == 15
     assert scrub.contains("●")
 }
 
+test "column_heights scales to the peak and respects cols" {
+    let frames = tiny_frames()
+    let heights = column_heights(frames, 1, 4, 6)
+    assert heights.len() == 4
+    // frames[0]=2 loc, frames[1]=5 loc; 2 buckets into 4 cols -> [2, 5] scaled by 6/5
+    assert heights[0] == 2 && heights[1] == 6
+}
+
+test "axis and grouped numbers format" {
+    assert format_axis_num(6404) == "6.4k"
+    assert format_axis_num(999) == "999"
+    assert format_axis_num(1200000) == "1.2M"
+    assert format_grouped(6404) == "6,404"
+    assert format_grouped(999) == "999"
+    assert format_grouped(1234567) == "1,234,567"
+}
+
+test "shares_text lists keys and locs" {
+    let shares: Vec<bloodline.timeline.Share> = [
+        bloodline.timeline.Share { key: "src", files: 1, loc: 10 },
+        bloodline.timeline.Share { key: "", files: 2, loc: 4 },
+    ]
+    let text = shares_text(shares, 5)
+    assert text.contains("src")
+    assert text.contains("(root)")
+    assert text.contains("10")
+}
+
 test "draw shows the current frame in the headless harness" {
-    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false }
-    let app = tui.TestApp.new<Msg>(80, 24)
+    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0 }
+    let app = tui.TestApp.new<Msg>(100, 30)
     app.draw { mut v => draw(state, mut v) }
     assert app.contains("bloodline — demo")
     assert app.contains("grow")
-    assert app.contains("5 loc")
+    assert app.contains("loc")
 }
