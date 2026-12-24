@@ -1,13 +1,66 @@
 namespace bloodline
 
-pub fn greet() -> str {
-    "hello from bloodline\n"
+// SPIKE (throwaway, see docs/spike-pkg-git.md): prove pkg/git walk + diff +
+// blob reads end-to-end. Replaced by the real core in the next step.
+fn spike_lines(data: Vec<u8>) -> u64 fails { std.Malformed } {
+    let text = std.text.from_utf8(data)?
+    text.lines().len()
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+fn spike_kind(kind: git.diff.DeltaKind) -> str {
+    match kind {
+        .Added => "added"
+        .Deleted => "deleted"
+        .Modified => "modified"
+        .TypeChanged => "typechanged"
+    }
 }
 
-test "greets" {
-    assert greet() == "hello from bloodline\n"
+pub fn main() -> u8 fails { git.Error, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let path = if args.len() > 0 { args[0] } else { "." }
+        let repo = git.open(path)?
+        let store = git.object.Store.open(repo)?
+        let head = git.rev.rev_parse(repo, mut store, "HEAD")?
+        let opts = git.rev.WalkOptions { order: .Topo, first_parent: true }
+        let walk = git.rev.Walk.new(opts)
+        walk.push(head)
+        let entries = walk.walk(mut store)?
+        std.sys.Stdio.write_out("commits=${entries.len()}\n")?
+        let prev_tree: Option<git.Oid> = .None
+        for k in 0..entries.len() {
+            let idx = entries.len() - 1 - k
+            let .Some(entry) = entries.get_view(idx) else { continue }
+            let diffs = git.diff.diff_trees(
+                mut store,
+                prev_tree,
+                .Some(entry.commit.tree),
+                git.diff.TreeDiffOptions.default(),
+            )?
+            std.sys.Stdio.write_out(
+                "commit ${entry.oid.short_hex(7)} ${entry.commit.author.name} ${entry.commit.author.timestamp} ${entry.commit.summary}\n",
+            )?
+            for fd in diffs {
+                let new_lines: u64 = 0
+                if fd.new_oid is .Some(oid) {
+                    let data = store.read_blob(oid)?
+                    new_lines = spike_lines(data)?
+                }
+                std.sys.Stdio.write_out(
+                    "  ${spike_kind(fd.kind)} ${fd.path} new_lines=${new_lines}\n",
+                )?
+            }
+            prev_tree = .Some(entry.commit.tree)
+        }
+        0
+    }
+}
+
+test "spike helpers count lines and name delta kinds" {
+    assert spike_lines(std.bytes.of_str("a\nb\nc"))? == 3
+    assert spike_kind(.Added) == "added"
+    assert spike_kind(.Deleted) == "deleted"
+    assert spike_kind(.Modified) == "modified"
+    assert spike_kind(.TypeChanged) == "typechanged"
 }

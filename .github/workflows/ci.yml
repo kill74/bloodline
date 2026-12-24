@@ -40,8 +40,8 @@ jobs:
       - name: Check
         run: blood check
 
-      - name: Lint
-        run: blood lint
+      - name: Lint (own package; dependency advice excluded)
+        run: blood lint bloodline
 
       - name: Test
         run: blood test
