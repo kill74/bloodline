@@ -43,31 +43,54 @@ priv fn collect_tree(
     }
 }
 
-priv fn changes_between(
-    mut store: git.object.Store,
-    old_tree: Option<git.Oid>,
-    new_tree: git.Oid,
-) -> Vec<bloodline.timeline.Change> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let diffs = git.diff.diff_trees(
-        mut store,
-        old_tree,
-        .Some(new_tree),
-        git.diff.TreeDiffOptions.default(),
-    )?
-    let changes: Vec<bloodline.timeline.Change> = []
-    for fd in diffs {
-        let new_lines: u64 = 0
-        if fd.new_oid is .Some(oid) {
-            let data = store.read_blob(oid)?
-            new_lines = bloodline.timeline.count_lines(data)
+/// Blob line counts for one commit's diff, computed in parallel. Each worker
+/// clones the read-only `Store` (cheap: a few hundred bytes of paths and a
+/// fresh inflate scratch — no shared state, no lock), so the pack inflate and
+/// window refills run concurrently across `std.tasks.PoolTasks` workers.
+/// `std.sys.Fs` lends its slot to worker threads; the results are the same
+/// line counts the sequential path produces. A read failure is counted; the
+/// caller then re-reads the failed blobs sequentially so the exact error the
+/// sequential path would have raised (missing object, corrupt pack, ...) is
+/// what the caller sees — parallelism never changes the reported failure.
+priv fn line_counts_parallel(
+    oids: Vec<git.Oid>,
+    store: git.object.Store,
+) -> Vec<u64> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { git.Error, std.sys.IoError } {
+    let failed = std.sync.Atomic.new<u64>(0)
+    let counts: Vec<u64> = std.tasks.par_map_dynamic(oids, 256, { id => {
+        if id.is_zero() {
+            // Deleted paths have no blob; the sequential path never read them.
+            return 0
         }
-        changes.push(bloodline.timeline.Change {
-            path: fd.path.clone(),
-            kind: change_kind(fd.kind),
-            new_lines,
-        })
+        let s: git.object.Store = store.clone()
+        let o: git.Oid = id
+        try {
+            let data = s.read_blob(o)?
+            bloodline.timeline.count_lines(data)
+        } catch {
+            _ => {
+                // Count the failure; the caller re-reads the failed blobs
+                // sequentially so the exact sequential error surfaces.
+                std.sys.Stdio.eprintln("bloodline: blob read failed in parallel worker")
+                let _ = failed.fetch_add(1, std.sync.Ordering.Relaxed)
+                0
+            }
+        }
+    } })
+    if failed.load(std.sync.Ordering.Relaxed) > 0 {
+        // Re-read sequentially to surface the true error (same as the old
+        // sequential `read_blob` path); this only runs on broken repositories.
+        let s2: git.object.Store = store.clone()
+        for i in 0..oids.len() {
+            let .Some(oid) = oids.get_view(i) else { continue }
+            if oid.is_zero() {
+                continue
+            }
+            let data = s2.read_blob(oid)?
+            let _ = bloodline.timeline.count_lines(data)
+        }
     }
-    changes
+    counts
 }
 
 /// Load `rev` from the repository at `path` as core inputs.
@@ -83,7 +106,7 @@ pub fn load(
     rev: str,
     first_parent: bool,
     max_count: u64,
-) -> Loaded needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+) -> Loaded needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { git.Error, std.sys.IoError } {
     let repo = git.open(path)?
     let store = git.object.Store.open(repo)?
     let parts = rev.split("..")
@@ -129,7 +152,39 @@ pub fn load(
     for k in 0..entries.len() {
         let idx = entries.len() - 1 - k
         let .Some(entry) = entries.get_view(idx) else { continue }
-        let changes = changes_between(mut store, prev_tree, entry.commit.tree)?
+        // Collect the changed blobs first, then count their lines in parallel
+        // (see `line_counts_parallel`); deleted paths contribute 0.
+        let diffs = git.diff.diff_trees(
+            mut store,
+            prev_tree,
+            .Some(entry.commit.tree),
+            git.diff.TreeDiffOptions.default(),
+        )?
+        let oids: Vec<git.Oid> = []
+        let kinds: Vec<git.diff.DeltaKind> = []
+        let paths: Vec<str> = []
+        for fd in diffs {
+            if fd.new_oid is .Some(oid) {
+                oids.push(oid)
+            } else {
+                // Deleted paths have no blob to read; the sequential path
+                // counted them as 0 lines without touching the store.
+                oids.push(git.Oid.zero(store.format))
+            }
+            kinds.push(fd.kind)
+            paths.push(fd.path.clone())
+        }
+        let counts = line_counts_parallel(oids, store)?
+        let changes: Vec<bloodline.timeline.Change> = []
+        for i in 0..paths.len() {
+            let .Some(kind) = kinds.get_view(i) else { continue }
+            let .Some(count) = counts.get_view(i) else { continue }
+            changes.push(bloodline.timeline.Change {
+                path: paths[i].clone(),
+                kind: change_kind(kind),
+                new_lines: if kinds[i] is .Deleted { 0 } else { count.to_owned() },
+            })
+        }
         facts.push(bloodline.timeline.CommitFacts {
             oid: entry.oid.to_hex(),
             timestamp: entry.commit.author.timestamp,
@@ -184,7 +239,7 @@ priv fn make_fixture() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs, std.
 }
 
 test "load replays a fixture repo exactly" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = make_fixture()?
         defer std.test.TempDir.close_quiet(move dir)
         let loaded = load(dir.path(), "HEAD", true, 0)?
@@ -202,7 +257,7 @@ test "load replays a fixture repo exactly" {
 }
 
 test "load range A..B seeds baseline from A" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = make_fixture()?
         defer std.test.TempDir.close_quiet(move dir)
         let loaded = load(dir.path(), "HEAD~2..HEAD", true, 0)?
@@ -221,7 +276,7 @@ test "load range A..B seeds baseline from A" {
 }
 
 test "load max_count window seeds baseline from parent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = make_fixture()?
         defer std.test.TempDir.close_quiet(move dir)
         let loaded = load(dir.path(), "HEAD", true, 1)?

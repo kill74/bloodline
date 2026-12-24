@@ -9,8 +9,11 @@ DUR=11
 FPS=4
 
 tmux kill-session -t "$SESSION" 2>/dev/null || true
-tmux new-session -d -s "$SESSION" -x "$COLS" -y "$ROWS" "$BIN --demo"
-sleep 0.6
+tmux new-session -d -s "$SESSION" -x "$COLS" -y "$ROWS"
+tmux set-environment -t "$SESSION" BLOOD_TERM_TRUECOLOR 1
+tmux set-environment -t "$SESSION" COLORTERM truecolor
+tmux send-keys -t "$SESSION" "env -u NO_COLOR $BIN --demo" Enter
+sleep 1.2
 
 mkdir -p /tmp/opencode/frames
 rm -f /tmp/opencode/frames/*.png
@@ -30,4 +33,4 @@ echo "captured $(ls /tmp/opencode/frames/*.ansi | wc -l) frames"
 
 # Render frames to the README GIF. Needs Pillow (pip install pillow) and the
 # JetBrains Mono font; edit paths in this script if yours differ.
-python3 render-demo-frames.py
+python3 tools/render-demo-frames.py

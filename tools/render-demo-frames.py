@@ -23,6 +23,7 @@ CH = SIZE + 6
 PAD_TOP = (CH - SIZE) // 2
 BG = (13, 17, 23)
 FG = (230, 237, 243)
+BASE16 = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
 COLORS = {
     "black": (40, 40, 50),
     "red": (255, 90, 90),
@@ -41,7 +42,12 @@ COLORS = {
     "brightcyan": (150, 245, 250),
     "brightwhite": (255, 255, 255),
 }
-BASE16 = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+# Half-block fills for the area chart.
+HALF_UP = (223, 226, 231)  # ▀
+HALF_DN = (226, 226, 231)  # ▄
+BLOCK = (219, 226, 231)  # █
+LIGHT = (96, 125, 139)  # ▒
+DIMBAR = (38, 50, 56)  # ▒ dim
 
 
 def ansi256(n):
@@ -93,9 +99,9 @@ def parse_sgr(codes, bold, reverse, fg, bg):
         elif p.isdigit() and 40 <= int(p) <= 47:
             bg = COLORS[BASE16[int(p) - 40]]
         elif p.isdigit() and 90 <= int(p) <= 97:
-            fg = COLORS[BASE16[int(p) - 90 + 8]]
+            fg = COLORS[BASE16[int(p) - 90]]
         elif p.isdigit() and 100 <= int(p) <= 107:
-            bg = COLORS[BASE16[int(p) - 100 + 8]]
+            bg = COLORS[BASE16[int(p) - 100]]
         j += 1
     return bold, reverse, fg, bg
 
@@ -133,8 +139,30 @@ def render(ansi_text):
                     if fill != BG:
                         d.rectangle([cx, cy, cx + CW, cy + CH], fill=fill)
                     glyph = fg if not reverse else bg
-                    font = f_bold if bold else f_reg
-                    d.text((cx, cy + PAD_TOP), ch, font=font, fill=glyph)
+                    if ch == "█":
+                        # Solid block glyph: fill the whole cell.
+                        d.rectangle(
+                            [cx + 1, cy + 1, cx + CW - 1, cy + CH - 2], fill=glyph
+                        )
+                    elif ch == "▀":
+                        d.rectangle(
+                            [cx + 1, cy + 1, cx + CW - 1, cy + CH // 2], fill=glyph
+                        )
+                    elif ch == "▄":
+                        d.rectangle(
+                            [cx + 1, cy + CH // 2, cx + CW - 1, cy + CH - 2], fill=glyph
+                        )
+                    elif ch == "▒":
+                        # Dithered fill.
+                        d.rectangle(
+                            [cx + 1, cy + 1, cx + CW - 1, cy + CH - 2], fill=glyph
+                        )
+                        for yy in range(cy + 2, cy + CH - 2, 2):
+                            for xx in range(cx + 2, cx + CW - 2, 2):
+                                d.point((xx, yy), fill=BG)
+                    else:
+                        font = f_bold if bold else f_reg
+                        d.text((cx, cy + PAD_TOP), ch, font=font, fill=glyph)
                 x += 1
     return img
 

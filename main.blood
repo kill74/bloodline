@@ -29,7 +29,7 @@ fn load_or_report(
     rev: str,
     first_parent: bool,
     max_count: u64,
-) -> Option<gitsource.Loaded> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+) -> Option<gitsource.Loaded> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     try {
         .Some(gitsource.load(path, rev, first_parent, max_count)?)
     } catch {

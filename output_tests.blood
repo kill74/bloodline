@@ -1,0 +1,9 @@
+namespace bloodline.output
+
+test "format_date does not trap on i64::MIN" {
+    // -timestamp overflows the checked i64 for timestamp == i64::MIN;
+    // the floor-day division must use a wrap-safe form instead.
+    let d = format_date(-9223372036854775807 - 1)
+    assert d.len() >= 10
+    assert d.contains("-")
+}
