@@ -1,6 +1,6 @@
 Package {
     name: "bloodline"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.22"
     entry: "bloodline.main"
     ffi: Ffi {}

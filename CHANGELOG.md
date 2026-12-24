@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
 ### Added
 
 - Project scaffold: pinned Blood toolchain `0.0.22`, CI gate
@@ -44,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of overflowing), the top share row is emphasized, the churn
   delta reads in a blue secondary, and the footer is a themed
   `tui.kit.key_hints` row. Re-recorded `docs/assets/demo.gif`.
+- Performance: incremental aggregation in `bloodline.timeline` (breakdowns
+  and totals maintained per change instead of rebuilt per frame) and
+  parallel blob line-counting in `bloodline.gitsource`
+  (`std.tasks.par_map_dynamic`). `--stats` on a 250-commit / 4.4M-LOC
+  repository went from ~0.97s to ~0.33s (2.95x), with byte-identical output.
 
 ### Fixed
 
@@ -60,4 +67,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `oid[0..7]` prefix slice is replaced by a length-guarded slice that
   prints short oids whole.
 
-[Unreleased]: https://github.com/kill74/bloodline/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kill74/bloodline/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kill74/bloodline/compare/v0.1.0...v0.2.0
