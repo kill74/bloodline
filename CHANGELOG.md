@@ -24,5 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--snapshot REV`, `--rev`, `-n/--max-commits`, `--stride`, `--all-parents`,
   framework `--help`/`--version`, and friendly mapped git errors with exit
   codes (1 = repository/revision, 2 = usage).
+- Terminal player (`bloodline.player`, default mode): autoplaying LOC area
+  chart, scrubber, current-frame breakdowns, and controls (buttons,
+  space/n/p/q keys) driven by a forked ticker task over a wake channel.
+  Headless-tested with `tui.TestApp` and pty-smoke-tested end-to-end.
 
 [Unreleased]: https://github.com/kill74/bloodline/compare/v0.1.0...HEAD

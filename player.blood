@@ -1,0 +1,329 @@
+namespace bloodline.player
+
+/// Messages that drive the player: ticker (from the forked clock task),
+/// button presses, and quit.
+@derive(Copy)
+pub enum Msg { Tick, Next, Prev, PlayPause, Quit }
+
+/// Whole player state. `frames` is the immutable timeline; `idx` is the
+/// frame currently on screen.
+pub struct State {
+    pub title: str
+    pub frames: Vec<bloodline.timeline.Frame>
+    pub idx: u64
+    pub playing: bool
+}
+
+priv fn frame_loc(frames: Vec<bloodline.timeline.Frame>, idx: u64) -> u64 {
+    match frames.get_view(idx) {
+        .Some(frame) => frame.loc
+        .None => 0
+    }
+}
+
+priv fn bucket_loc(
+    frames: Vec<bloodline.timeline.Frame>,
+    count: u64,
+    cols: u64,
+    col: u64,
+) -> u64 {
+    if count == 0 || cols == 0 {
+        return 0
+    }
+    if count <= cols {
+        if col < count {
+            return frame_loc(frames, col)
+        }
+        return 0
+    }
+    let start = col * count / cols
+    let end = (col + 1) * count / cols
+    let best: u64 = 0
+    for i in start..end {
+        let value = frame_loc(frames, i)
+        if value > best {
+            best = value
+        }
+    }
+    best
+}
+
+/// ASCII/unicode area chart of LOC over the first `upto + 1` frames,
+/// sampled into `cols` buckets. Pure text: testable without a terminal.
+pub fn chart_text(frames: Vec<bloodline.timeline.Frame>, upto: u64, cols: u64) -> str {
+    let rows: u64 = 8
+    let count = if upto + 1 < frames.len() { upto + 1 } else { frames.len() }
+    let peak_loc: u64 = 0
+    for i in 0..count {
+        let value = frame_loc(frames, i)
+        if value > peak_loc {
+            peak_loc = value
+        }
+    }
+    let out = ""
+    for r in 0..rows {
+        let level = rows - r
+        for c in 0..cols {
+            let value = bucket_loc(frames, count, cols, c)
+            let scaled = if peak_loc == 0 { 0 } else { value * rows / peak_loc }
+            if scaled >= level {
+                out.push("█")
+            } else {
+                out.push(" ")
+            }
+        }
+        if r + 1 < rows {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Scrubber: a horizontal track with the playhead at `idx`.
+pub fn scrub_text(total: u64, idx: u64, width: u64) -> str {
+    if total == 0 || width == 0 {
+        return ""
+    }
+    let pos = if total <= 1 { 0 } else { idx * (width - 1) / (total - 1) }
+    let pos = if pos >= width { width - 1 } else { pos }
+    let out = ""
+    for i in 0..width {
+        if i == pos {
+            out.push("●")
+        } else {
+            out.push("─")
+        }
+    }
+    out
+}
+
+/// Top shares as "`key` bar loc" lines (shares arrive sorted by the core).
+pub fn shares_text(shares: Vec<bloodline.timeline.Share>, limit: u64) -> str {
+    let out = ""
+    if shares.len() == 0 {
+        return out
+    }
+    let max_loc = shares[0].loc
+    let shown = if limit < shares.len() { limit } else { shares.len() }
+    for i in 0..shown {
+        let .Some(share) = shares.get_view(i) else { continue }
+        let key = if share.key == "" { "(root)" } else { share.key }
+        let bar_len = if max_loc == 0 { 0 } else { share.loc * 36 / max_loc }
+        let line = "$key "
+        for _ in 0..bar_len {
+            line.push("█")
+        }
+        line.push(" ${share.loc}")
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(line)
+    }
+    out
+}
+
+fn draw(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text("bloodline — ${s.title}", .{ bold: true })
+        match s.frames.get_view(s.idx) {
+            .Some(frame) => {
+                v.text(
+                    "${bloodline.output.format_date(frame.timestamp)} · ${frame.author} · ${frame.summary}",
+                )
+                v.text(
+                    "${frame.files} files · ${frame.loc} loc (+${frame.added_lines} -${frame.deleted_lines})",
+                    .{ bold: true },
+                )
+                v.text(chart_text(s.frames, s.idx, 64))
+                v.text(scrub_text(s.frames.len(), s.idx, 64))
+                v.text("by directory:")
+                v.text(shares_text(frame.by_dir, 5))
+            }
+            .None => {
+                v.text("no commits in this range — press q to quit")
+            }
+        }
+        v.row(tui.Box {}) { mut v =>
+            v.button("prev", "< Prev", .Prev)
+            v.button("playpause", if s.playing { "Pause" } else { "Play" }, .PlayPause)
+            v.button("next", "Next >", .Next)
+            v.button("quit", "Quit", .Quit)
+        }
+        v.text("space play/pause · n/p step · q quit · tab+enter buttons", .{ dim: true })
+    }
+}
+
+fn step_next(mut s: State) {
+    if s.idx + 1 < s.frames.len() {
+        s.idx += 1
+    }
+    s.playing = false
+}
+
+fn update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .Tick => {
+            if s.playing {
+                if s.idx + 1 < s.frames.len() {
+                    s.idx += 1
+                } else {
+                    s.playing = false
+                }
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .Next => {
+            step_next(mut s)
+            .Redraw
+        }
+        .Prev => {
+            if s.idx > 0 {
+                s.idx -= 1
+            }
+            s.playing = false
+            .Redraw
+        }
+        .PlayPause => {
+            if s.playing {
+                s.playing = false
+            } else {
+                if s.idx + 1 >= s.frames.len() {
+                    s.idx = 0
+                }
+                s.playing = true
+            }
+            .Redraw
+        }
+        .Quit => .Quit,
+    }
+}
+
+fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) {
+        .Quit
+    } else if tui.matches_chord(tui.chord(' ', 0), ev) {
+        update(mut s, .PlayPause)
+    } else if tui.matches_chord(tui.chord('n', 0), ev) || tui.matches_chord(tui.chord('l', 0), ev) {
+        update(mut s, .Next)
+    } else if tui.matches_chord(tui.chord('p', 0), ev) || tui.matches_chord(tui.chord('h', 0), ev) {
+        update(mut s, .Prev)
+    } else {
+        .None
+    }
+}
+
+priv fn ticker(
+    sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) -> u8 needs { std.tasks.Tasks, terminal.TermWakeSys } fails { std.tasks.Cancelled } {
+    loop {
+        std.tasks.sleep(std.time.millis(150))?
+        match sink.send(.Tick) {
+            .Ok(_) => {
+                let _ = waker.wake()
+            }
+            .Err(_) => break,
+        }
+    }
+    0
+}
+
+/// Play `frames` in the terminal until the user quits. Returns 0 on a clean
+/// quit, 1 if the terminal runtime failed. Auto-plays from the first frame;
+/// a forked task ticks the channel every 150ms while the UI thread runs.
+pub fn play(move title: str, move frames: Vec<bloodline.timeline.Frame>) -> u8 needs {
+    std.sys.Host,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.tasks.Tasks,
+} {
+    let config = tui.RunConfig { title: "bloodline" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let sink = inbox.sink()
+    let waker = wake.waker()
+    let state = State { title, frames, idx: 0, playing: true }
+    let status: i32 = 1
+    scope {
+        let worker = fork {
+            try { ticker(sink, waker)? } catch { std.tasks.Cancelled { .. } => 0 }
+        }
+        status = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wake,
+            inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => update(mut s, msg) },
+            { mut s, ev, _ => on_key(mut s, ev) },
+        )
+        std.sync.Channel.close(inbox)
+        let _joined = match std.tasks.Task.join(move worker) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        std.sync.Sink.release(move sink)
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+priv fn tiny_frames() -> Vec<bloodline.timeline.Frame> {
+    let facts: Vec<bloodline.timeline.CommitFacts> = [
+        bloodline.timeline.CommitFacts {
+            oid: "aaa111",
+            timestamp: 1704103200,
+            author: "Ada",
+            author_email: "",
+            summary: "initial",
+            changes: [bloodline.timeline.Change { path: "a.txt", kind: .Added, new_lines: 2 }],
+        },
+        bloodline.timeline.CommitFacts {
+            oid: "bbb222",
+            timestamp: 1706781600,
+            author: "Grace",
+            author_email: "",
+            summary: "grow",
+            changes: [bloodline.timeline.Change { path: "a.txt", kind: .Modified, new_lines: 5 }],
+        },
+    ]
+    bloodline.timeline.build_from([], "", facts, 1)
+}
+
+test "update ticks, steps, and restarts playback" {
+    let state = State { title: "demo", frames: tiny_frames(), idx: 0, playing: true }
+    assert update(mut state, .Tick) is .Redraw
+    assert state.idx == 1
+    assert update(mut state, .Tick) is .Redraw
+    assert state.idx == 1 && !state.playing
+    assert update(mut state, .PlayPause) is .Redraw
+    assert state.idx == 0 && state.playing
+    assert update(mut state, .Next) is .Redraw
+    assert state.idx == 1 && !state.playing
+    assert update(mut state, .Quit) is .Quit
+}
+
+test "chart and scrubber render the playhead" {
+    let frames = tiny_frames()
+    assert chart_text(frames, 1, 16).contains("█")
+    let scrub = scrub_text(3, 1, 5)
+    assert scrub.len() == 15
+    assert scrub.contains("●")
+}
+
+test "draw shows the current frame in the headless harness" {
+    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false }
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("bloodline — demo")
+    assert app.contains("grow")
+    assert app.contains("5 loc")
+}

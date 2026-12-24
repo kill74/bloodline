@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     toolchain: "0.0.22"
     entry: "bloodline.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }

@@ -108,7 +108,17 @@ fn load_or_report(
     }
 }
 
-fn run(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn run(cli: Cli) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Host,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
     let modes: u64 = (if cli.stats { 1 } else { 0 })
         + (if cli.export == "" { 0 } else { 1 })
         + (if cli.snapshot == "" { 0 } else { 1 })
@@ -160,22 +170,26 @@ fn run(cli: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErr
         std.sys.Stdio.write_out(output.stats_text(meta, frames))?
         0
     } else {
-        for i in 0..frames.len() {
-            let .Some(frame) = frames.get_view(i) else { continue }
-            std.sys.Stdio.write_out(
-                "frame ${frame.oid[0..7]} files=${frame.files} loc=${frame.loc} +${frame.added_lines} -${frame.deleted_lines}\n",
-            )?
-        }
-        0
+        player.play(move repo_path, move frames)
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    try {
-        let parsed = cli.parse<Cli>(std.os.args())?
-        run(parsed)?
-    } catch {
-        std.sys.IoError { .. } => 1,
-        u => cli.report(u),
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        try {
+            let parsed = cli.parse<Cli>(std.os.args())?
+            run(parsed)?
+        } catch {
+            std.sys.IoError { .. } => 1,
+            u => cli.report(u),
+        }
     }
 }
