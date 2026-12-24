@@ -1,0 +1,160 @@
+import os
+from PIL import Image, ImageDraw, ImageFont
+
+COLS, ROWS = 88, 30
+SIZE = 15
+FONT_REG = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf"
+FONT_BOLD = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf"
+f_reg = ImageFont.truetype(FONT_REG, SIZE)
+f_bold = ImageFont.truetype(FONT_BOLD, SIZE)
+CW = (
+    int(
+        max(
+            f_reg.getlength("M"),
+            f_reg.getlength("█"),
+            f_reg.getlength("●"),
+            f_bold.getlength("M"),
+            f_bold.getlength("█"),
+        )
+    )
+    + 1
+)
+CH = SIZE + 6
+PAD_TOP = (CH - SIZE) // 2
+BG = (13, 17, 23)
+FG = (230, 237, 243)
+COLORS = {
+    "black": (40, 40, 50),
+    "red": (255, 90, 90),
+    "green": (90, 220, 140),
+    "yellow": (240, 200, 90),
+    "blue": (100, 170, 255),
+    "magenta": (220, 130, 255),
+    "cyan": (90, 220, 230),
+    "white": (240, 240, 245),
+    "brightblack": (120, 125, 135),
+    "brightred": (255, 130, 130),
+    "brightgreen": (140, 245, 180),
+    "brightyellow": (255, 225, 140),
+    "brightblue": (150, 200, 255),
+    "brightmagenta": (240, 180, 255),
+    "brightcyan": (150, 245, 250),
+    "brightwhite": (255, 255, 255),
+}
+BASE16 = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+
+
+def ansi256(n):
+    if n < 8:
+        return COLORS[BASE16[n]]
+    if n < 16:
+        return COLORS[BASE16[n - 8 + 8]]
+    if n < 232:
+        v = n - 16
+        conv = lambda x: 0 if x == 0 else 55 + x * 40
+        return (conv(v // 36), conv((v % 36) // 6), conv(v % 6))
+    v = (n - 232) * 10 + 8
+    return (v, v, v)
+
+
+def parse_sgr(codes, bold, reverse, fg, bg):
+    parts = [p for p in codes.split(";")] if codes else []
+    if not parts:
+        parts = ["0"]
+    j = 0
+    while j < len(parts):
+        p = parts[j]
+        if p in ("", "0"):
+            bold, reverse, fg, bg = False, False, FG, BG
+        elif p == "1":
+            bold = True
+        elif p == "2":
+            fg = (150, 155, 165)
+        elif p == "22":
+            bold = False
+        elif p == "7":
+            reverse = True
+        elif p == "27":
+            reverse = False
+        elif p == "38" and j + 2 < len(parts) and parts[j + 1] == "5":
+            fg = ansi256(int(parts[j + 2]))
+            j += 2
+        elif p == "38" and j + 4 < len(parts) and parts[j + 1] == "2":
+            fg = (int(parts[j + 2]), int(parts[j + 3]), int(parts[j + 4]))
+            j += 4
+        elif p == "48" and j + 2 < len(parts) and parts[j + 1] == "5":
+            bg = ansi256(int(parts[j + 2]))
+            j += 2
+        elif p == "48" and j + 4 < len(parts) and parts[j + 1] == "2":
+            bg = (int(parts[j + 2]), int(parts[j + 3]), int(parts[j + 4]))
+            j += 4
+        elif p.isdigit() and 30 <= int(p) <= 37:
+            fg = COLORS[BASE16[int(p) - 30]]
+        elif p.isdigit() and 40 <= int(p) <= 47:
+            bg = COLORS[BASE16[int(p) - 40]]
+        elif p.isdigit() and 90 <= int(p) <= 97:
+            fg = COLORS[BASE16[int(p) - 90 + 8]]
+        elif p.isdigit() and 100 <= int(p) <= 107:
+            bg = COLORS[BASE16[int(p) - 100 + 8]]
+        j += 1
+    return bold, reverse, fg, bg
+
+
+import re
+
+SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
+
+
+def render(ansi_text):
+    img = Image.new("RGB", (COLS * CW, ROWS * CH), BG)
+    d = ImageDraw.Draw(img)
+    bold = reverse = False
+    fg = FG
+    bg = BG
+    lines = ansi_text.split("\n")
+    for row in range(ROWS):
+        line = lines[row] if row < len(lines) else ""
+        cy = row * CH
+        x = 0
+        i = 0
+        while i < len(line):
+            m = SGR_RE.search(line, i)
+            if m is None:
+                chunk = line[i:]
+                i = len(line)
+            else:
+                chunk = line[i : m.start()]
+                i = m.end()
+                bold, reverse, fg, bg = parse_sgr(m.group(1), bold, reverse, fg, bg)
+            for ch in chunk:
+                if x < COLS and ch != " ":
+                    cx = x * CW
+                    fill = bg if not reverse else fg
+                    if fill != BG:
+                        d.rectangle([cx, cy, cx + CW, cy + CH], fill=fill)
+                    glyph = fg if not reverse else bg
+                    font = f_bold if bold else f_reg
+                    d.text((cx, cy + PAD_TOP), ch, font=font, fill=glyph)
+                x += 1
+    return img
+
+
+def is_blank(img):
+    extrema = img.getextrema()
+    return all(lo == hi == c for (lo, hi), c in zip(extrema, BG))
+
+
+files = sorted(f for f in os.listdir("/tmp/opencode/frames") if f.endswith(".ansi"))
+frames = []
+for fn in files:
+    text = open(f"/tmp/opencode/frames/{fn}", encoding="utf-8", errors="replace").read()
+    frames.append(render(text))
+
+while frames and is_blank(frames[0]):
+    frames.pop(0)
+
+out = "/home/guilhermesales/bloodline/docs/assets/demo.gif"
+frames[0].save(
+    out, save_all=True, append_images=frames[1:], duration=250, loop=0, optimize=True
+)
+print(f"frames={len(frames)} size={frames[0].size} -> {out}")

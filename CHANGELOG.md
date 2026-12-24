@@ -32,5 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (composes with `--stats`/`--export`/`--snapshot`).
 - Piped stdout in player mode falls back to the compact stats summary
   instead of a terminal UI that cannot run.
+- README hero GIF of the player (recorded from the real TUI via tmux,
+  reproducible with `tools/record-demo-gif.sh`), plus release workflow
+  building tagged Linux binaries with checksums.
 
 [Unreleased]: https://github.com/kill74/bloodline/compare/v0.1.0...HEAD

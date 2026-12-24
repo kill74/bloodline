@@ -33,6 +33,18 @@ that keep it fast, tested, and dependency-light are welcome.
   (filesystem, terminal) at the edges behind services.
 - Read-only by design: `bloodline` never writes to the target repository.
 
+## Regenerating the demo GIF
+
+`docs/assets/demo.gif` is recorded from the real TUI:
+
+```sh
+bash tools/record-demo-gif.sh   # captures tmux panes, then renders
+```
+
+The capture script records `bloodline --demo` into ANSI frames; the Python
+script turns those frames into the GIF (needs `Pillow` and the JetBrains
+Mono Nerd Font, whose cell width the chart depends on).
+
 ## Reporting bugs
 
 Use the bug-report issue template. Include the `bloodline --version` output,

@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Cache Blood toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains
+          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Test gate
+        run: blood test
+
+      - name: Build release binary
+        run: |
+          blood build -o bloodline .
+          asset="bloodline-${GITHUB_REF_NAME}-linux-x86_64"
+          mv bloodline "$asset"
+          sha256sum "$asset" > "$asset.sha256"
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
+          generate_release_notes: true
