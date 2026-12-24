@@ -37,6 +37,9 @@ jobs:
       - name: Confirm pinned toolchain
         run: blood --version
 
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
       - name: Check
         run: blood check
 
