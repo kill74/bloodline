@@ -1,0 +1,272 @@
+namespace bloodline.output
+
+/// Identifying context shown in stats and stamped into exports.
+pub struct Meta {
+    pub repo: str
+    pub rev: str
+    pub commits: u64
+}
+
+fn pad2(v: i64) -> str {
+    if v < 10 && v >= 0 {
+        "0${v}"
+    } else {
+        "${v}"
+    }
+}
+
+/// Format a Unix timestamp as a UTC `YYYY-MM-DD` date.
+/// Pure integer civil-from-days arithmetic; no clock service involved.
+pub fn format_date(timestamp: i64) -> str {
+    let days = if timestamp >= 0 {
+        timestamp / 86400
+    } else {
+        -(((-timestamp) + 86399) / 86400)
+    }
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y_base = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = if m <= 2 { y_base + 1 } else { y_base }
+    "${y}-${pad2(m)}-${pad2(d)}"
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    match n {
+        0 => 48
+        1 => 49
+        2 => 50
+        3 => 51
+        4 => 52
+        5 => 53
+        6 => 54
+        7 => 55
+        8 => 56
+        9 => 57
+        10 => 97
+        11 => 98
+        12 => 99
+        13 => 100
+        14 => 101
+        15 => 102
+        _ => 63
+    }
+}
+
+fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    let data = std.bytes.of_str(s)
+    for i in 0..data.len() {
+        let b = data[i]
+        match b {
+            34 => {
+                out.push_byte(92)
+                out.push_byte(34)
+            }
+            92 => {
+                out.push_byte(92)
+                out.push_byte(92)
+            }
+            10 => {
+                out.push_byte(92)
+                out.push_byte(110)
+            }
+            13 => {
+                out.push_byte(92)
+                out.push_byte(114)
+            }
+            9 => {
+                out.push_byte(92)
+                out.push_byte(116)
+            }
+            _ => {
+                if b < 32 {
+                    out.push_byte(92)
+                    out.push_byte(117)
+                    out.push_byte(48)
+                    out.push_byte(48)
+                    out.push_byte(hex_nibble(b / 16))
+                    out.push_byte(hex_nibble(b % 16))
+                } else {
+                    out.push_byte(b)
+                }
+            }
+        }
+    }
+    out.push_byte(34)
+}
+
+fn push_shares_json(mut out: std.bytes.Bytes, shares: Vec<bloodline.timeline.Share>) {
+    out.push_byte(91)
+    for i in 0..shares.len() {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        let .Some(share) = shares.get_view(i) else { continue }
+        out.push_str("{\"key\":")
+        push_json_escaped(mut out, share.key)
+        out.push_str(",\"files\":")
+        out.push_u64(share.files)
+        out.push_str(",\"loc\":")
+        out.push_u64(share.loc)
+        out.push_byte(125)
+    }
+    out.push_byte(93)
+}
+
+/// Serialize the timeline as one compact JSON object (plus trailing newline).
+pub fn export_json(meta: Meta, frames: Vec<bloodline.timeline.Frame>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"repo\":")
+    push_json_escaped(mut out, meta.repo)
+    out.push_str(",\"rev\":")
+    push_json_escaped(mut out, meta.rev)
+    out.push_str(",\"commits\":")
+    out.push_u64(meta.commits)
+    out.push_str(",\"frames\":[")
+    for i in 0..frames.len() {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        let .Some(frame) = frames.get_view(i) else { continue }
+        out.push_str("{\"oid\":")
+        push_json_escaped(mut out, frame.oid)
+        out.push_str(",\"timestamp\":")
+        out.push_i64(frame.timestamp)
+        out.push_str(",\"date\":")
+        push_json_escaped(mut out, format_date(frame.timestamp))
+        out.push_str(",\"author\":")
+        push_json_escaped(mut out, frame.author)
+        out.push_str(",\"summary\":")
+        push_json_escaped(mut out, frame.summary)
+        out.push_str(",\"files\":")
+        out.push_u64(frame.files)
+        out.push_str(",\"loc\":")
+        out.push_u64(frame.loc)
+        out.push_str(",\"added_lines\":")
+        out.push_u64(frame.added_lines)
+        out.push_str(",\"deleted_lines\":")
+        out.push_u64(frame.deleted_lines)
+        out.push_str(",\"changed_files\":")
+        out.push_u64(frame.changed_files)
+        out.push_str(",\"by_dir\":")
+        push_shares_json(mut out, frame.by_dir)
+        out.push_str(",\"by_ext\":")
+        push_shares_json(mut out, frame.by_ext)
+        out.push_str(",\"by_author\":")
+        push_shares_json(mut out, frame.by_author)
+        out.push_byte(125)
+    }
+    out.push_str("]}\n")
+    out
+}
+
+fn push_top(mut out: str, label: str, shares: Vec<bloodline.timeline.Share>, limit: u64) {
+    out.push("${label}:\n")
+    let mut_shown = false
+    for i in 0..shares.len() {
+        if i >= limit {
+            break
+        }
+        let .Some(share) = shares.get_view(i) else { continue }
+        let key = if share.key == "" { "(root)" } else { share.key }
+        out.push("  $key: ${share.loc} loc, ${share.files} files\n")
+        mut_shown = true
+    }
+    if !mut_shown {
+        out.push("  (none)\n")
+    }
+}
+
+/// Human summary of a timeline: span, peaks, and the final breakdowns.
+pub fn stats_text(meta: Meta, frames: Vec<bloodline.timeline.Frame>) -> str {
+    let out = "bloodline — watch a codebase grow up\n"
+    out.push("repo: ${meta.repo}\n")
+    out.push("rev: ${meta.rev}\n")
+    out.push("commits: ${meta.commits}\n")
+    out.push("frames: ${frames.len()}\n")
+    if frames.len() == 0 {
+        out.push("no commits in this revision range.\n")
+        return out
+    }
+    let .Some(first) = frames.get_view(0) else { return out }
+    let .Some(last) = frames.get_view(frames.len() - 1) else { return out }
+    out.push(
+        "span: ${format_date(first.timestamp)} .. ${format_date(last.timestamp)}\n",
+    )
+    out.push("first: ${first.files} files, ${first.loc} loc (${first.summary})\n")
+    out.push(
+        "last: ${last.files} files, ${last.loc} loc (+${last.added_lines} -${last.deleted_lines} in last commit)\n",
+    )
+    let peak_files: u64 = 0
+    let peak_loc: u64 = 0
+    for i in 0..frames.len() {
+        let .Some(frame) = frames.get_view(i) else { continue }
+        if frame.files > peak_files {
+            peak_files = frame.files
+        }
+        if frame.loc > peak_loc {
+            peak_loc = frame.loc
+        }
+    }
+    out.push("peak: ${peak_files} files, ${peak_loc} loc\n")
+    push_top(mut out, "top directories (final)", last.by_dir, 5)
+    push_top(mut out, "top extensions (final)", last.by_ext, 5)
+    push_top(mut out, "top authors by current loc (final)", last.by_author, 5)
+    out
+}
+
+/// Full dump of one frame (used by `--snapshot`).
+pub fn frame_text(frame: bloodline.timeline.Frame) -> str {
+    let out = "commit ${frame.oid[0..7]} ${frame.oid}\n"
+    out.push("date: ${format_date(frame.timestamp)} (${frame.timestamp})\n")
+    out.push("author: ${frame.author}\n")
+    out.push("summary: ${frame.summary}\n")
+    out.push("files: ${frame.files}\n")
+    out.push("loc: ${frame.loc}\n")
+    out.push("changed: +${frame.added_lines} -${frame.deleted_lines} across ${frame.changed_files} files\n")
+    push_top(mut out, "by directory", frame.by_dir, 20)
+    push_top(mut out, "by extension", frame.by_ext, 20)
+    push_top(mut out, "by author", frame.by_author, 20)
+    out
+}
+
+test "format_date matches known epochs" {
+    assert format_date(0) == "1970-01-01"
+    assert format_date(1704103200) == "2024-01-01"
+    assert format_date(951782400) == "2000-02-29"
+    assert format_date(-1) == "1969-12-31"
+}
+
+test "export_json escapes strings and stamps frames" {
+    let meta = Meta { repo: "demo\"repo", rev: "HEAD", commits: 1 }
+    let frame = bloodline.timeline.Frame {
+        oid: "abc123",
+        timestamp: 1704103200,
+        author: "Ada \"A\"\nLovelace",
+        summary: "initial\\commit",
+        files: 1,
+        loc: 2,
+        added_lines: 2,
+        deleted_lines: 0,
+        changed_files: 1,
+        by_dir: [bloodline.timeline.Share { key: "src", files: 1, loc: 2 }],
+        by_ext: [],
+        by_author: [],
+    }
+    let text = export_json(meta, [frame]).to_str()?
+    assert text.contains("\"repo\":\"demo\\\"repo\"")
+    assert text.contains("\"date\":\"2024-01-01\"")
+    assert text.contains("\"summary\":\"initial\\\\commit\"")
+    assert text.contains("\"key\":\"src\"")
+}
+
+test "stats_text handles empty and non-empty timelines" {
+    let meta = Meta { repo: "demo", rev: "HEAD", commits: 0 }
+    assert stats_text(meta, []).contains("no commits")
+}

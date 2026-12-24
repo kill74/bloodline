@@ -20,5 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   core inputs via `pkg/git` — first-parent walks, ranges (`A..B`), and
   `max_count` windows with baseline seeding so totals stay exact.
   Integration-tested against a fixture repository built in a temp dir.
+- Headless CLI (`@derive(cli.Command)`): `--stats`, `--export FILE|-`,
+  `--snapshot REV`, `--rev`, `-n/--max-commits`, `--stride`, `--all-parents`,
+  framework `--help`/`--version`, and friendly mapped git errors with exit
+  codes (1 = repository/revision, 2 = usage).
 
 [Unreleased]: https://github.com/kill74/bloodline/compare/v0.1.0...HEAD
