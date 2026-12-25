@@ -24,8 +24,9 @@ bloodline /path/to/repo
 bloodline --demo
 ```
 
-In the player: `space` play/pause, `n`/`p` (or `l`/`h`) step, buttons
-tab-focusable, `q` quits. Piped stdout prints the summary instead.
+In the player: `space` play/pause, `←`/`→` (or `n`/`p`, `j`/`k`, `l`/`h`)
+step, `g`/`G` jump to the first/last commit, `q` quits. Piped stdout
+prints the summary instead.
 
 ## CLI
 

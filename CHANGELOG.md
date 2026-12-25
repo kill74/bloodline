@@ -6,6 +6,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Player UI redesigned as a dashboard (btop/lazygit conventions): raised
+  header bar with play-state, commit meta line (short oid, date, author,
+  summary), and a metric strip with semantic green/red churn. The chart now
+  draws the full history at a fixed scale — a height-gradient filled area
+  behind the playhead, a faint ghost contour of the future ahead, sparse
+  fixed-width axis labels, a ▼ playhead marker, and a progress bar.
+  Breakdown entries became full-width stacked bars (key + `loc · %` over an
+  eighths-fractional bar scaled to the block max) spread over the panel
+  height, with block totals in the section headers. New keys: arrow keys,
+  `j`/`k`, `g`/`G` (and Home/End) for first/last commit.
+- Re-recorded `docs/assets/demo.gif`.
+
+### Fixed
+
+- `tools/render-demo-frames.py` applied each SGR sequence before drawing the
+  preceding text chunk, shifting every recorded span's color by one; it now
+  applies sequences after their chunk and handles SGR 39/49 defaults.
+  `tools/record-demo-gif.sh` sets truecolor env vars inline for the pane.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
