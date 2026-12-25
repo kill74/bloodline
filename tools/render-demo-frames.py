@@ -78,6 +78,10 @@ def parse_sgr(codes, bold, reverse, fg, bg):
             fg = (150, 155, 165)
         elif p == "22":
             bold = False
+        elif p == "39":
+            fg = FG
+        elif p == "49":
+            bg = BG
         elif p == "7":
             reverse = True
         elif p == "27":
@@ -130,8 +134,9 @@ def render(ansi_text):
                 i = len(line)
             else:
                 chunk = line[i : m.start()]
-                i = m.end()
-                bold, reverse, fg, bg = parse_sgr(m.group(1), bold, reverse, fg, bg)
+            # Draw the chunk under the state accumulated so far, THEN apply
+            # the SGR sequence that follows it (applying it first shifts every
+            # span's color by one).
             for ch in chunk:
                 if x < COLS and ch != " ":
                     cx = x * CW
@@ -140,10 +145,9 @@ def render(ansi_text):
                         d.rectangle([cx, cy, cx + CW, cy + CH], fill=fill)
                     glyph = fg if not reverse else bg
                     if ch == "█":
-                        # Solid block glyph: fill the whole cell.
-                        d.rectangle(
-                            [cx + 1, cy + 1, cx + CW - 1, cy + CH - 2], fill=glyph
-                        )
+                        # Solid block glyph: fill the whole cell (seamless bars
+                        # and chart surface, like a real terminal).
+                        d.rectangle([cx, cy, cx + CW - 1, cy + CH - 1], fill=glyph)
                     elif ch == "▀":
                         d.rectangle(
                             [cx + 1, cy + 1, cx + CW - 1, cy + CH // 2], fill=glyph
@@ -164,6 +168,9 @@ def render(ansi_text):
                         font = f_bold if bold else f_reg
                         d.text((cx, cy + PAD_TOP), ch, font=font, fill=glyph)
                 x += 1
+            if m is not None:
+                bold, reverse, fg, bg = parse_sgr(m.group(1), bold, reverse, fg, bg)
+                i = m.end()
     return img
 
 

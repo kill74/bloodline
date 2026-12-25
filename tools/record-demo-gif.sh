@@ -12,7 +12,7 @@ tmux kill-session -t "$SESSION" 2>/dev/null || true
 tmux new-session -d -s "$SESSION" -x "$COLS" -y "$ROWS"
 tmux set-environment -t "$SESSION" BLOOD_TERM_TRUECOLOR 1
 tmux set-environment -t "$SESSION" COLORTERM truecolor
-tmux send-keys -t "$SESSION" "env -u NO_COLOR $BIN --demo" Enter
+tmux send-keys -t "$SESSION" "env -u NO_COLOR BLOOD_TERM_TRUECOLOR=1 COLORTERM=truecolor TERM=xterm-256color $BIN --demo" Enter
 sleep 1.2
 
 mkdir -p /tmp/opencode/frames
