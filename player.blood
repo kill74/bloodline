@@ -3,7 +3,7 @@ namespace bloodline.player
 /// Messages that drive the player: ticker (from the forked clock task),
 /// buttons, and quit.
 @derive(Copy)
-pub enum Msg { Tick, Next, Prev, PlayPause, Quit }
+pub enum Msg { Tick, Next, Prev, First, Last, PlayPause, Quit }
 
 /// Whole player state. `frames` is the immutable timeline; `idx` is the
 /// frame currently on screen.
@@ -18,18 +18,83 @@ pub struct State {
 @derive(Copy)
 priv struct Plot { cols: u64, rows: u64 }
 
-/// Palette: one cyan accent (bright edge, dim fill), white numerals, and a
-/// blue secondary reserved for the current frame's highlight (playhead,
-/// churn delta, live stat line) so chrome and data read at a glance.
+/// Skin: every chrome/data color resolved from the active theme (so the UI
+/// follows terminal depth and light/dark instead of hardcoding ANSI slots).
+/// The chart gradient is the one exception — it needs a multi-stop ramp the
+/// theme does not provide, so it lerps fixed RGB stops (the terminal layer
+/// quantizes them down on shallower terminals).
 @derive(Copy)
-priv struct Palette {
-    priv accent: tui.Color = tui.Color.ansi(6)
-    priv dim: tui.Color = tui.Color.ansi(8)
-    priv bright: tui.Color = tui.Color.ansi(15)
-    priv secondary: tui.Color = tui.Color.ansi(4)
+priv struct Skin {
+    priv accent: tui.Color = tui.Color {}
+    priv text: tui.Color = tui.Color {}
+    priv quiet: tui.Color = tui.Color {}
+    priv faint: tui.Color = tui.Color {}
+    priv border: tui.Color = tui.Color {}
+    priv ok: tui.Color = tui.Color {}
+    priv danger: tui.Color = tui.Color {}
+    priv raised: tui.Color = tui.Color {}
+    priv selected: tui.Color = tui.Color {}
 }
 
-priv fn pal() -> Palette { Palette {} }
+priv fn skin_from(th: tui.Theme) -> Skin {
+    // Text/border/surface pens follow the theme; accent and the semantic
+    // ok/danger pens are pinned RGB (the app always runs the Dark theme, and
+    // the stock Dark accent reads salmon-red on truecolor terminals — alarms
+    // must stay red and accents cyan regardless of the theme's mood).
+    Skin {
+        accent: tui.Color.rgb(34, 211, 238),
+        text: th.text.foreground,
+        quiet: th.quiet.foreground,
+        faint: th.faint.foreground,
+        border: th.border,
+        ok: tui.Color.rgb(74, 222, 128),
+        danger: tui.Color.rgb(248, 113, 113),
+        raised: th.raised,
+        selected: th.selected,
+    }
+}
+
+/// Saturating u64 subtraction for layout math (narrow terminals must clip,
+/// never trap on checked underflow).
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+/// One RGB channel lerped by permille (integer, clamped at the ends).
+priv fn lerp_ch(a: u64, b: u64, permille: u64) -> u64 {
+    let p: i64 = permille.to_i64()
+    let clamped: i64 = if p < 0 { 0 } else if p > 1000 { 1000 } else { p }
+    let v: i64 = a.to_i64() + (b.to_i64() - a.to_i64()) * clamped / 1000
+    if v < 0 { 0 } else { v.to_u64() }
+}
+
+/// Chart gradient stops (deep teal -> cyan -> pale ice), like btop's meters:
+/// low rows stay quiet, the surface reads bright.
+priv fn chart_rgb(permille: u64) -> (u64, u64, u64) {
+    let pm = if permille > 1000 { 1000 } else { permille }
+    if pm < 450 {
+        let t = pm * 1000 / 450
+        (lerp_ch(21, 8, t), lerp_ch(94, 145, t), lerp_ch(117, 178, t))
+    } else if pm < 750 {
+        let t = (pm - 450) * 1000 / 300
+        (lerp_ch(8, 34, t), lerp_ch(145, 211, t), lerp_ch(178, 238, t))
+    } else {
+        let t = (pm - 750) * 1000 / 250
+        (lerp_ch(34, 186, t), lerp_ch(211, 242, t), lerp_ch(238, 253, t))
+    }
+}
+
+priv fn ramp_color(permille: u64) -> tui.Color {
+    let (r, g, b) = chart_rgb(permille)
+    tui.Color.rgb(r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+/// Surface color of a column: its gradient stop lightened toward white so the
+/// top edge of the area reads as a bright contour against the body.
+priv fn top_color(permille: u64) -> tui.Color {
+    let (r, g, b) = chart_rgb(permille)
+    tui.Color.rgb(lerp_ch(r, 255, 550).to_u8(), lerp_ch(g, 255, 550).to_u8(), lerp_ch(b, 255, 550).to_u8())
+}
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested)
@@ -163,7 +228,9 @@ priv fn column_heights_peak(
     for c in 0..cols {
         let value = bucket_loc(frames, count, cols, c)
         let scaled = if peak == 0 { 0 } else { value * rows / peak }
-        let h = if scaled == 0 { 0 } else { scaled }
+        // A nonzero bucket always shows at least one cell, so a mostly-flat
+        // history still draws a visible surface instead of vanishing.
+        let h = if scaled == 0 && value > 0 { 1 } else if scaled > rows { rows } else { scaled }
         out.push(h)
     }
     out
@@ -234,57 +301,238 @@ pub fn shares_text(shares: Vec<bloodline.timeline.Share>, limit: u64) -> str {
     out
 }
 
+/// Right-aligned axis label in a fixed-width field, so every chart row lines
+/// up regardless of the label's digit count (`"  950"`, `" 1.9k"`).
+pub fn axis_label(level: u64, width: u64) -> str {
+    let s = format_axis_num(level)
+    let out = ""
+    let pad = sat_sub(width, s.len())
+    for _ in 0..pad {
+        out.push(" ")
+    }
+    out.push(s)
+    out
+}
+
+/// `part` as a permille of `whole` (0 when `whole` is 0, clamped at 1000).
+pub fn bar_permille(part: u64, whole: u64) -> u64 {
+    if whole == 0 || part == 0 {
+        return 0
+    }
+    let pm = part * 1000 / whole
+    if pm > 1000 { 1000 } else { pm }
+}
+
+/// `part` as a whole percentage of `whole` (0 when `whole` is 0).
+pub fn share_pct(part: u64, whole: u64) -> u64 {
+    if whole == 0 { 0 } else { part * 100 / whole }
+}
+
+/// Splits `permille` of `width` cells into whole blocks plus an eighths
+/// remainder for a fractional glyph (`▏▎▍▌▋▊▉`), so bars land on the exact
+/// ratio instead of rounding to whole cells.
+pub fn bar_fill(permille: u64, width: u64) -> (u64, u64) {
+    let pm = if permille > 1000 { 1000 } else { permille }
+    let scaled = pm * width
+    (scaled / 1000, (scaled % 1000) * 8 / 1000)
+}
+
+/// The fractional block glyph for eighths 1..7 (empty for 0).
+priv fn frac_glyph(eighths: u64) -> str {
+    match eighths {
+        1 => "▏",
+        2 => "▎",
+        3 => "▍",
+        4 => "▌",
+        5 => "▋",
+        6 => "▊",
+        7 => "▉",
+        _ => "",
+    }
+}
+
+/// First 7 chars of an oid (whole oid when shorter — never traps).
+pub fn short_oid(oid: str) -> str {
+    if oid.len() >= 7 { oid[0..7].clone() } else { oid.clone() }
+}
+
+/// Display form of an oid: short, without a dangling separator dash when the
+/// cut lands on one (`demo12-deadbeef` -> `demo12`).
+priv fn oid_label(oid: str) -> str {
+    let s = short_oid(oid)
+    if s.len() > 1 && s.ends_with("-") { s[0..s.len() - 1].clone() } else { s }
+}
+
+/// How many entries each breakdown block shows within `inner_lines` panel
+/// lines: 3 headers are fixed, each entry costs 2 lines (key row + bar), and
+/// the rest is distributed round-robin (directory, extension, author) under
+/// caps 5/5/4 so tall terminals stay balanced and short ones clip cleanly.
+pub fn block_limits(inner_lines: u64) -> (u64, u64, u64) {
+    let total = sat_sub(inner_lines, 3) / 2
+    let d: u64 = 0
+    let e: u64 = 0
+    let a: u64 = 0
+    let placed: u64 = 0
+    for _ in 0..14 {
+        if placed >= total {
+            break
+        }
+        if placed % 3 == 0 && d < 5 {
+            d += 1
+            placed += 1
+        } else if placed % 3 == 1 && e < 5 {
+            e += 1
+            placed += 1
+        } else if placed % 3 == 2 && a < 4 {
+            a += 1
+            placed += 1
+        } else if d < 5 {
+            d += 1
+            placed += 1
+        } else if e < 5 {
+            e += 1
+            placed += 1
+        } else if a < 4 {
+            a += 1
+            placed += 1
+        }
+    }
+    (d, e, a)
+}
+
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
 
-/// One line of header info: date, author, and summary for the current frame.
-fn line_meta(frame: bloodline.timeline.Frame) -> str {
-    "${bloodline.output.format_date(frame.timestamp)} · ${frame.author} · ${frame.summary}"
-}
-
-/// Current-frame stat line: files, total loc (bright), and churn delta.
-fn draw_stat_line(mut v: tui.View<Msg>, frame: bloodline.timeline.Frame, p: Palette) {
-    v.rich(tui.TextOptions {}) { mut v =>
-        v.span("${format_grouped(frame.files)} files · ", tui.Style { foreground: p.dim })
-        v.span("${format_grouped(frame.loc)} loc", tui.Style { bold: true, foreground: p.bright })
-        v.span(
-            " (+${frame.added_lines} -${frame.deleted_lines})",
-            tui.Style { foreground: p.secondary },
+/// Top status bar (btop/k9s style): brand left on a raised surface, play
+/// state badge and frame position right.
+fn draw_header(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
+    let (state_glyph, state_color) = if s.playing { ("▶ ", skin.accent) } else { ("‖ ", skin.quiet) }
+    let state_label = if s.playing { "playing" } else { "paused" }
+    v.row_keyed(
+        "hdr",
+        width: .Fill,
+        height: .fixed(1),
+        gap: 1,
+        background: skin.raised,
+        padding: .x(1),
+    ) { v =>
+        v.text(
+            "◆ bloodline — ${s.title}",
+            tui.TextOptions { bold: true, foreground: skin.accent },
         )
+        v.spacer(.Fill, .fixed(1))
+        if s.frames.len() > 0 && cols >= 56 {
+            v.text("${s.idx + 1}/${s.frames.len()}", tui.TextOptions { foreground: skin.quiet })
+            v.rich(tui.TextOptions {}) { mut v =>
+                v.span(state_glyph, tui.Style { foreground: state_color, bold: true })
+                v.span(state_label, tui.Style { foreground: skin.text, bold: true })
+            }
+        }
     }
 }
 
-/// The area chart panel: y-axis labels, the filled area, the scrubber, and
-/// the date endpoints. `plot` is the chart grid inside the panel. A degenerate
-/// plot (no usable grid) falls back to the plain-text chart.
-fn draw_chart_panel(mut v: tui.View<Msg>, s: State, plot: Plot, p: Palette) {
-    let rows = plot.rows
-    let cols = plot.cols
-    if rows < 1 || cols < 1 {
-        v.text(chart_text(s.frames, s.idx, cols, rows), tui.TextOptions { foreground: p.accent })
+/// Commit line for the current frame: short oid in the accent, then date,
+/// author, and summary in quiet ink (summary truncated to the terminal).
+fn draw_meta_line(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
+    let .Some(frame) = s.frames.get_view(s.idx) else {
+        v.text("no commits in this range — press q to quit", tui.TextOptions { foreground: skin.quiet })
         return
     }
-    let count = if s.idx + 1 < s.frames.len() { s.idx + 1 } else { s.frames.len() }
-    let peak = peak_loc(s.frames, count)
-    let heights = column_heights_peak(s.frames, count, cols, rows, peak)
+    let oid = oid_label(frame.oid)
+    let suffix = " · ${bloodline.output.format_date(frame.timestamp)} · ${frame.author} · ${frame.summary}"
+    let budget = sat_sub(sat_sub(cols, 6), 10)
+    let suffix_budget = if budget < 8 { 8 } else { budget }
+    let shown = ui.tokens.fit_with(suffix, suffix_budget, ui.tokens.Cut.Right, ui.tokens.WidthMethod.Unicode)
     v.rich(tui.TextOptions {}) { mut v =>
-        let r = rows
+        v.span(oid, tui.Style { foreground: skin.accent, bold: true })
+        v.span(shown, tui.Style { foreground: skin.quiet })
+    }
+}
+
+/// Metric strip: LOC and FILES as bright numerals, churn with semantic
+/// green/red so additions and deletions read at a glance.
+fn draw_metrics_line(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
+    // Below 56 cells the strip cannot fit its segments; the meta line and
+    // panel totals still carry the numbers.
+    if cols < 56 {
+        v.spacer(.Hug, .fixed(1))
+        return
+    }
+    let .Some(frame) = s.frames.get_view(s.idx) else {
+        v.spacer(.Hug, .fixed(1))
+        return
+    }
+    let label_st = tui.Style { foreground: skin.quiet, bold: true }
+    let value_st = tui.Style { foreground: skin.text, bold: true }
+    let sep_st = tui.Style { foreground: skin.border }
+    v.rich(tui.TextOptions {}) { mut v =>
+        v.span("LOC ", label_st)
+        v.span(format_grouped(frame.loc), value_st)
+        v.span("  │  FILES ", sep_st)
+        v.span(format_grouped(frame.files), value_st)
+        v.span("  │  CHURN ", sep_st)
+        v.span("+${format_grouped(frame.added_lines)}", tui.Style { foreground: skin.ok, bold: true })
+        v.span(" −${format_grouped(frame.deleted_lines)}", tui.Style { foreground: skin.danger, bold: true })
+        v.span("  │  COMMIT ", sep_st)
+        v.span("${s.idx + 1}/${s.frames.len()}", value_st)
+    }
+}
+
+/// The area chart: the FULL history at a fixed scale (so playback never
+/// rescales), past columns filled with a height gradient and a bright top
+/// contour, future columns as a faint outline of where the code is headed,
+/// and the playhead column picked out in pale ice with a ▼ on the axis.
+/// Below: baseline, progress bar with percent, and the date endpoints.
+/// A degenerate plot falls back to the plain-text chart + scrubber.
+fn draw_chart_panel(mut v: tui.View<Msg>, s: State, plot: Plot, skin: Skin) {
+    let rows = plot.rows
+    let cols = plot.cols
+    let total = s.frames.len()
+    if rows < 3 || cols < 8 || total == 0 {
+        v.text(chart_text(s.frames, s.idx, cols, rows), tui.TextOptions { foreground: skin.accent })
+        if total > 0 {
+            v.text(scrub_text(total, s.idx, cols), tui.TextOptions { foreground: skin.accent })
+        }
+        return
+    }
+    let peak = peak_loc(s.frames, total)
+    let heights = column_heights_peak(s.frames, total, cols, rows, peak)
+    let play_col = if total <= cols { s.idx } else { s.idx * cols / total }
+    let play_col = if play_col >= cols { cols - 1 } else { play_col }
+    let mid_row = (rows + 1) / 2
+    v.rich(tui.TextOptions {}) { mut v =>
+        let r0 = rows
+        let r = r0
         while r >= 1 {
-            let level = peak * r / rows
-            let axis = format_axis_num(level)
-            v.span(" ${axis} │", tui.Style { foreground: p.dim })
+            let label = if r == rows {
+                axis_label(peak, 6)
+            } else if r == mid_row {
+                axis_label(peak / 2, 6)
+            } else if r == 1 {
+                "     0"
+            } else {
+                "      "
+            }
+            v.span(label, tui.Style { foreground: skin.quiet })
+            v.span(" │", tui.Style { foreground: skin.faint })
+            let body_color = ramp_color(r * 1000 / rows)
             for c in 0..cols {
                 let h = heights.get_cloned(c) ?? 0
-                let cur = c == cols - 1 && count > 0
-                if h >= r {
-                    if r == h {
-                        v.span("▀", tui.Style { foreground: p.bright })
+                let future = c > play_col
+                let play = c == play_col
+                if h >= r && !(future && r < h) {
+                    if play {
+                        v.span("█", tui.Style { foreground: top_color(1000) })
+                    } else if r == h {
+                        if future {
+                            v.span("█", tui.Style { foreground: skin.faint })
+                        } else {
+                            v.span("█", tui.Style { foreground: top_color(h * 1000 / rows) })
+                        }
                     } else {
-                        v.span("▄", tui.Style { foreground: p.accent })
+                        v.span("█", tui.Style { foreground: body_color })
                     }
-                } else if cur && c + 1 < cols {
-                    v.span(" ", tui.Style { foreground: p.dim })
                 } else {
                     v.span(" ", tui.Style {})
                 }
@@ -293,185 +541,232 @@ fn draw_chart_panel(mut v: tui.View<Msg>, s: State, plot: Plot, p: Palette) {
             r = r - 1
         }
     }
-    v.text(scrub_text(s.frames.len(), s.idx, cols), tui.TextOptions { foreground: p.accent })
-    let .Some(first) = s.frames.get_view(0) else { return }
-    let .Some(last) = s.frames.get_view(s.frames.len() - 1) else { return }
-    // The date endpoints need room for two 10-cell dates plus a gap; a plot
-    // too narrow for them keeps just the plain-text chart above.
-    if cols < 24 {
-        return
-    }
+    // Baseline with the playhead marker on it.
     v.rich(tui.TextOptions {}) { mut v =>
-        v.span(bloodline.output.format_date(first.timestamp), tui.Style { foreground: p.dim })
-        for _ in 0..(cols - 24) {
-            v.span(" ", tui.Style {})
+        v.span("       └", tui.Style { foreground: skin.faint })
+        let pre = ""
+        for _ in 0..play_col {
+            pre.push("─")
         }
-        v.span(bloodline.output.format_date(last.timestamp), tui.Style { foreground: p.dim })
+        v.span(pre, tui.Style { foreground: skin.faint })
+        v.span("▼", tui.Style { foreground: skin.accent, bold: true })
+        let post = ""
+        for _ in 0..sat_sub(sat_sub(cols, play_col), 1) {
+            post.push("─")
+        }
+        v.span(post, tui.Style { foreground: skin.faint })
+    }
+    // Progress through the timeline, aligned under the plot.
+    let pct = if total <= 1 { 100 } else { s.idx * 100 / (total - 1) }
+    let pm = if total <= 1 { 1000 } else { s.idx * 1000 / (total - 1) }
+    let pct_text = "${pct}%"
+    let bar_w = if cols > pct_text.len() + 2 { cols - pct_text.len() - 1 } else { cols }
+    let (full, eighths) = bar_fill(pm, bar_w)
+    let frac_w: u64 = if eighths > 0 { 1 } else { 0 }
+    let track = sat_sub(sat_sub(bar_w, full), frac_w)
+    v.rich(tui.TextOptions {}) { mut v =>
+        v.span("        ", tui.Style {})
+        let filled = ""
+        for _ in 0..full {
+            filled.push("█")
+        }
+        v.span(filled, tui.Style { foreground: skin.accent })
+        if eighths > 0 {
+            v.span(frac_glyph(eighths), tui.Style { foreground: skin.accent })
+        }
+        let rest = ""
+        for _ in 0..track {
+            rest.push("░")
+        }
+        v.span(rest, tui.Style { foreground: skin.faint })
+        v.span(" ${pct_text}", tui.Style { foreground: skin.quiet })
+    }
+    // Date endpoints aligned under the plot edges (the current frame's date
+    // is already in the meta line above).
+    let .Some(first) = s.frames.get_view(0) else { return }
+    let .Some(last) = s.frames.get_view(total - 1) else { return }
+    v.row(tui.Box { gap: 1, height: .fixed(1) }) { mut v =>
+        v.spacer(.fixed(8), .fixed(1))
+        v.text(bloodline.output.format_date(first.timestamp), tui.TextOptions { foreground: skin.quiet })
+        v.spacer(.Fill, .fixed(1))
+        v.text(bloodline.output.format_date(last.timestamp), tui.TextOptions { foreground: skin.quiet })
     }
 }
 
-/// One share row: dim key (truncated to 10 cells, right-padded to a fixed
-/// 11-cell column), cyan bar scaled to fill `bar_cols` with a faint `░`
-/// track behind it, bright grouped loc count. The row is exactly
-/// `bar_cols + 16` cells wide, so it never overflows the panel. `rank` marks
-/// the top row, whose key gets the bright emphasis.
+/// One share entry, two lines: key left and `loc · pct%` right on the first,
+/// a bar spanning the full panel width on the second. The bar is scaled to
+/// the block maximum with an eighths-fractional tip, so ratios land exactly
+/// and small shares still show a visible sliver. `rank` 0 gets the bold key.
 fn draw_share_row(
     mut v: tui.View<Msg>,
     share: bloodline.timeline.Share,
     max_loc: u64,
-    bar_cols: u64,
+    block_total: u64,
+    inner_w: u64,
     rank: u64,
-    p: Palette,
+    skin: Skin,
 ) {
     let raw_key = if share.key == "" { "(root)" } else { share.key }
-    let key = ui.tokens.fit_with(raw_key, 10, ui.tokens.Cut.Right, ui.tokens.WidthMethod.Unicode)
-    let bar_len = if max_loc == 0 || bar_cols == 0 {
-        0
-    } else {
-        share.loc * bar_cols / max_loc
-    }
     let loc_text = format_grouped(share.loc)
-    let key_w = ui.tokens.str_width_with(key, ui.tokens.WidthMethod.Unicode)
+    let pct_text = "${share_pct(share.loc, block_total)}%"
+    let right_text = "${loc_text} · ${pct_text}"
+    let right_w = ui.tokens.str_width_with(right_text, ui.tokens.WidthMethod.Unicode)
+    let key_budget_raw = sat_sub(sat_sub(inner_w, right_w), 1)
+    let key_budget = if key_budget_raw < 4 { 4 } else { key_budget_raw }
+    let key = ui.tokens.fit_with(raw_key, key_budget, ui.tokens.Cut.Right, ui.tokens.WidthMethod.Unicode)
     let key_st = if rank == 0 {
-        tui.Style { foreground: p.bright, bold: true }
+        tui.Style { foreground: skin.text, bold: true }
     } else {
-        tui.Style { foreground: p.dim }
+        tui.Style { foreground: skin.quiet }
     }
+    v.row(tui.Box { gap: 1, height: .fixed(1) }) { mut v =>
+        v.text(key, tui.TextOptions { foreground: key_st.foreground, bold: key_st.bold })
+        v.spacer(.Fill, .fixed(1))
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span(loc_text, tui.Style { foreground: skin.text, bold: true })
+            v.span(" · ${pct_text}", tui.Style { foreground: skin.quiet })
+        }
+    }
+    let (full, eighths) = bar_fill(bar_permille(share.loc, max_loc), inner_w)
+    let frac_w: u64 = if eighths > 0 { 1 } else { 0 }
+    let track = sat_sub(sat_sub(inner_w, full), frac_w)
     v.rich(tui.TextOptions {}) { mut v =>
-        v.span(" ${key}", key_st)
-        for _ in 0..(11 - key_w) {
-            v.span(" ", tui.Style {})
+        let filled = ""
+        for _ in 0..full {
+            filled.push("█")
         }
-        for _ in 0..bar_len {
-            v.span("█", tui.Style { foreground: p.accent })
+        v.span(filled, tui.Style { foreground: skin.accent })
+        if eighths > 0 {
+            v.span(frac_glyph(eighths), tui.Style { foreground: skin.accent })
         }
-        for _ in 0..(bar_cols - bar_len) {
-            v.span("░", tui.Style { foreground: p.dim })
+        let rest = ""
+        for _ in 0..track {
+            rest.push("░")
         }
-        v.span(" ${loc_text}", tui.Style { bold: true, foreground: p.bright })
-        v.span("\n", tui.Style {})
+        v.span(rest, tui.Style { foreground: skin.faint })
     }
 }
 
-/// The current-frame panel: title, then the directory/extension/author shares.
-fn draw_current_panel(mut v: tui.View<Msg>, s: State, bar_cols: u64, p: Palette) {
-    match s.frames.get_view(s.idx) {
-        .Some(frame) => {
-            v.text("current", tui.TextOptions { bold: true, foreground: p.bright })
-            shares_block(mut v, "by directory", frame.by_dir, 5, bar_cols, p)
-            shares_block(mut v, "by extension", frame.by_ext, 5, bar_cols, p)
-            shares_block(mut v, "by author", frame.by_author, 3, bar_cols, p)
-        }
-        .None => {
-            v.text("—", tui.TextOptions {})
-        }
-    }
-}
-
+/// One breakdown block: accent section header with the block total right,
+/// then the top `limit` entries (`shares_text` fallback on degenerate width).
 fn shares_block(
     mut v: tui.View<Msg>,
     label: str,
     shares: Vec<bloodline.timeline.Share>,
     limit: u64,
-    bar_cols: u64,
-    p: Palette,
+    inner_w: u64,
+    skin: Skin,
 ) {
-    v.text(label, tui.TextOptions { bold: true, foreground: p.bright })
+    let block_total: u64 = 0
+    for i in 0..shares.len() {
+        let .Some(share) = shares.get_view(i) else { continue }
+        block_total += share.loc
+    }
+    v.row(tui.Box { gap: 1, height: .fixed(1) }) { mut v =>
+        v.text(label, tui.TextOptions { bold: true, foreground: skin.accent })
+        v.spacer(.Fill, .fixed(1))
+        v.text(format_grouped(block_total), tui.TextOptions { foreground: skin.quiet })
+    }
     if shares.len() == 0 {
-        v.text("  (none)", tui.TextOptions { dim: true })
+        v.text("  (none)", tui.TextOptions { dim: true, foreground: skin.quiet })
         return
     }
-    // Below 20 inner cells the bar layout cannot fit its key column and count;
-    // fall back to the plain-text rows.
-    if bar_cols < 1 {
-        v.text(shares_text(shares, limit), tui.TextOptions { foreground: p.accent })
+    if inner_w < 8 {
+        v.text(shares_text(shares, limit), tui.TextOptions { foreground: skin.accent })
         return
     }
     let max_loc = shares[0].loc
     let shown = if limit < shares.len() { limit } else { shares.len() }
     for i in 0..shown {
         let .Some(share) = shares.get_view(i) else { continue }
-        draw_share_row(mut v, share, max_loc, bar_cols, i, p)
+        draw_share_row(mut v, share, max_loc, block_total, inner_w, i, skin)
     }
 }
 
-/// Left chart panel box: rounded border in the theme's quiet frame color.
-fn chart_box(mut v: tui.View<Msg>) -> tui.Box {
-    let th = v.theme()
-    tui.Box {
-        width: tui.Sizing.Fill,
-        height: tui.Sizing.Fill,
-        border: tui.Border.Rounded,
-        border_color: th.border,
-        padding: tui.Insets.all(1),
-        clip: true,
+/// Breakdown panel body: directory/extension/author blocks spread over the
+/// panel height with flexible spacers (btop-style widget rhythm).
+fn draw_breakdown(mut v: tui.View<Msg>, s: State, inner_w: u64, limits: (u64, u64, u64), skin: Skin) {
+    match s.frames.get_view(s.idx) {
+        .Some(frame) => {
+            let (d_lim, e_lim, a_lim) = limits
+            shares_block(mut v, "DIRECTORY", frame.by_dir, d_lim, inner_w, skin)
+            v.spacer(.Hug, .Fill)
+            shares_block(mut v, "EXTENSION", frame.by_ext, e_lim, inner_w, skin)
+            v.spacer(.Hug, .Fill)
+            shares_block(mut v, "AUTHOR", frame.by_author, a_lim, inner_w, skin)
+        }
+        .None => {
+            v.text("—", tui.TextOptions { foreground: skin.quiet })
+        }
     }
 }
 
-/// Right current-frame panel box: rounded border in the theme's quiet frame color.
-fn current_box(mut v: tui.View<Msg>, width: u16) -> tui.Box {
-    let th = v.theme()
-    tui.Box {
-        width: tui.Sizing.Fixed { cells: width },
-        height: tui.Sizing.Fill,
-        border: tui.Border.Rounded,
-        border_color: th.border,
-        padding: tui.Insets.all(1),
-        clip: true,
+/// One footer hint: bold accent key, quiet label.
+fn draw_hint(mut v: tui.View<Msg>, key: str, label: str, skin: Skin) {
+    v.span(key, tui.Style { foreground: skin.accent, bold: true })
+    v.span(" ${label}   ", tui.Style { foreground: skin.quiet })
+}
+
+/// Footer: key hints left (the keys programmers actually reach for), frame
+/// position right.
+fn draw_footer(mut v: tui.View<Msg>, s: State, skin: Skin) {
+    v.row(tui.Box { gap: 1, width: .Fill, height: .fixed(1) }) { mut v =>
+        v.rich(tui.TextOptions {}) { mut v =>
+            draw_hint(mut v, "space", "play/pause", skin)
+            draw_hint(mut v, "←→", "step", skin)
+            draw_hint(mut v, "g/G", "home/end", skin)
+            draw_hint(mut v, "q", "quit", skin)
+        }
+        v.spacer(.Fill, .fixed(1))
+        if s.frames.len() > 0 {
+            v.text("${s.idx + 1}/${s.frames.len()}", tui.TextOptions { foreground: skin.quiet })
+        }
     }
 }
 
 fn draw(s: State, mut v: tui.View<Msg>) {
-    let p = pal()
+    let skin = skin_from(v.theme())
     let cols = v.width().to_u64()
     let rows = v.height().to_u64()
-    // Right panel is a fixed 34-cell card (border + padding included) so the
-    // share rows below can budget their cells; the chart takes the rest.
-    // Narrow terminals (cols <= 60) get a proportional right panel; keep its
-    // inner width non-negative so the subtractions below cannot underflow.
-    let right_w: u64 = if cols > 60 { 34 } else { cols / 3 }
-    let right_inner = if right_w > 4 { right_w - 4 } else { 0 }
-    // Share rows are `1 + 10 + 2 + bar + 1 + 6` cells wide, so the bar gets
-    // whatever is left after the key column and the loc column.
-    let bar_cols: u64 = if right_inner > 22 { right_inner - 22 } else { 1 }
-    // Outer padding (1 each side) + row gap (2). At tiny widths the right
-    // panel alone would eat everything, so `cols / 2` splits the remainder.
-    let left_w: u64 = if cols > right_w + 4 { cols - right_w - 4 } else { cols / 2 }
-    let chart_rows: u64 = if rows > 12 { rows - 10 } else { rows / 2 }
-    // Plot sits inside the left panel: border (2) + padding (2) + axis label (8).
+    // Right breakdown panel is a fixed 38-cell card on wide terminals
+    // (`Sizing.Fixed` is total width, border + padding included); narrow
+    // terminals get a proportional panel. Bars budget the inner width minus
+    // one safety cell so they never kiss the border.
+    let right_w: u64 = if cols > 60 { 38 } else { cols / 3 }
+    let right_inner = sat_sub(right_w, 5)
+    // Content padding (1 each side) + panel gap (1); `left_w` is the chart
+    // panel's total width.
+    let left_w: u64 = if cols > right_w + 3 { cols - right_w - 3 } else { cols / 2 }
+    // Chrome outside the panels: header row + meta + metrics + footer + the
+    // content column's gaps. Saturating so tiny terminals clip, never trap.
+    let panels_h = sat_sub(rows, 7)
+    // Chart plot inside its panel: border (2) + title/divider (2) + axis band
+    // (8) horizontally; baseline + progress + dates (3) vertically.
     let plot = Plot {
-        cols: if left_w > 12 { left_w - 12 } else { 1 },
-        rows: if chart_rows > 4 { chart_rows - 2 } else { 2 },
+        cols: if left_w > 13 { left_w - 13 } else { 1 },
+        rows: if panels_h > 7 { panels_h - 7 } else { 2 },
     }
-    v.col(tui.Box { padding: tui.Insets.all(1), width: tui.Sizing.Fill, height: tui.Sizing.Fill }) { mut v =>
-        v.text("bloodline — ${s.title}", tui.TextOptions { bold: true, foreground: p.bright })
-        match s.frames.get_view(s.idx) {
-            .Some(frame) => {
-                v.text(
-                    line_meta(frame),
-                    tui.TextOptions { foreground: p.dim },
-                )
-                draw_stat_line(mut v, frame, p)
+    let limits = block_limits(sat_sub(panels_h, 4))
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        draw_header(mut v, s, skin, cols)
+        v.col(tui.Box { padding: tui.Insets.x(1), width: .Fill, height: .Fill, gap: 1 }) { mut v =>
+            draw_meta_line(mut v, s, skin, cols)
+            draw_metrics_line(mut v, s, skin, cols)
+            v.row(tui.Box { gap: 1, width: .Fill, height: .Fill }) { mut v =>
+                tui.kit.panel(mut v, "chart", "loc over time", tui.Box { width: .Fill, height: .Fill, border: .Rounded, clip: true }) { mut v =>
+                    draw_chart_panel(mut v, s, plot, skin)
+                }
+                tui.kit.panel(
+                    mut v,
+                    "breakdown",
+                    "breakdown",
+                    tui.Box { width: .Fixed { cells: right_w.to_u16() }, height: .Fill, border: .Rounded, clip: true },
+                ) { mut v =>
+                    draw_breakdown(mut v, s, right_inner, limits, skin)
+                }
             }
-            .None => {
-                v.text("no commits in this range — press q to quit", tui.TextOptions {})
-            }
+            draw_footer(mut v, s, skin)
         }
-        v.row(tui.Box { gap: 2, width: tui.Sizing.Fill, height: tui.Sizing.Fill }) { mut v =>
-            v.col(chart_box(mut v)) { mut v =>
-                v.text("loc ▲", tui.TextOptions { foreground: p.dim })
-                draw_chart_panel(mut v, s, plot, p)
-            }
-            v.col(current_box(mut v, right_w.to_u16())) { mut v =>
-                draw_current_panel(mut v, s, bar_cols, p)
-            }
-        }
-        let hints: Vec<tui.kit.KeyHint> = [
-            tui.kit.KeyHint { key: "space", label: "play/pause" },
-            tui.kit.KeyHint { key: "n/p", label: "step" },
-            tui.kit.KeyHint { key: "q", label: "quit" },
-        ]
-        tui.kit.key_hints(mut v, "hints", hints)
     }
 }
 
@@ -508,6 +803,18 @@ fn update(mut s: State, msg: Msg) -> tui.Action {
             s.playing = false
             .Redraw
         }
+        .First => {
+            s.idx = 0
+            s.playing = false
+            .Redraw
+        }
+        .Last => {
+            if s.frames.len() > 0 {
+                s.idx = s.frames.len() - 1
+            }
+            s.playing = false
+            .Redraw
+        }
         .PlayPause => {
             if s.playing {
                 s.playing = false
@@ -528,10 +835,20 @@ fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         .Quit
     } else if tui.matches_chord(tui.chord(' ', 0), ev) {
         update(mut s, .PlayPause)
-    } else if tui.matches_chord(tui.chord('n', 0), ev) || tui.matches_chord(tui.chord('l', 0), ev) {
+    } else if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev)
+        || tui.matches_chord(tui.chord('n', 0), ev)
+        || tui.matches_chord(tui.chord('l', 0), ev)
+        || tui.matches_chord(tui.chord('j', 0), ev) {
         update(mut s, .Next)
-    } else if tui.matches_chord(tui.chord('p', 0), ev) || tui.matches_chord(tui.chord('h', 0), ev) {
+    } else if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev)
+        || tui.matches_chord(tui.chord('p', 0), ev)
+        || tui.matches_chord(tui.chord('h', 0), ev)
+        || tui.matches_chord(tui.chord('k', 0), ev) {
         update(mut s, .Prev)
+    } else if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) || tui.matches_chord(tui.chord('g', 0), ev) {
+        update(mut s, .First)
+    } else if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) || tui.matches_chord(tui.chord('G', 0), ev) {
+        update(mut s, .Last)
     } else {
         .None
     }
@@ -712,8 +1029,60 @@ test "draw clamps share keys to the panel width" {
     let app = tui.TestApp.new<Msg>(88, 30)
     app.draw { mut v => draw(state, mut v) }
     let text = app.text()
-    let marker = text.find("by author") ?? 0
+    let marker = text.find("AUTHOR") ?? 0
     let panel = if marker < text.len() { text[marker..text.len()].clone() } else { "" }
-    assert panel.contains("Maximilia…")
-    assert !panel.contains("Robespierre")
+    assert panel.contains("Maximilian")
+    assert panel.contains("…")
+    assert !panel.contains("Saint-Just")
+}
+
+test "axis labels pad to a fixed field" {
+    assert axis_label(950, 6) == "   950"
+    assert axis_label(1900, 6) == "  1.9k"
+    assert axis_label(0, 6) == "     0"
+    // Wider than the field: returned whole (clipped by the panel, never traps).
+    assert axis_label(1234567, 3) == "1.2M"
+}
+
+test "share bars land on the exact ratio" {
+    assert bar_permille(0, 100) == 0
+    assert bar_permille(50, 100) == 500
+    assert bar_permille(100, 100) == 1000
+    assert bar_permille(150, 100) == 1000
+    assert bar_permille(1, 0) == 0
+    assert share_pct(1, 4) == 25
+    assert share_pct(1, 0) == 0
+    // 333 permille of 30 cells = 9.99 cells -> 9 whole + eighths tip.
+    let (full, eighths) = bar_fill(333, 30)
+    assert full == 9 && eighths == 7
+    let (full100, eighths100) = bar_fill(1000, 30)
+    assert full100 == 30 && eighths100 == 0
+    let (full0, eighths0) = bar_fill(0, 30)
+    assert full0 == 0 && eighths0 == 0
+    let (fullw, _) = bar_fill(500, 0)
+    assert fullw == 0
+}
+
+test "block limits fit the panel height budget" {
+    // inner 19 lines: 3 headers fixed, 8 entries fit (2 lines each).
+    let (d, e, a) = block_limits(19)
+    assert d + e + a == 8
+    assert block_limits(0) == (0, 0, 0)
+    let (d2, e2, a2) = block_limits(100)
+    assert d2 == 5 && e2 == 5 && a2 == 4
+    assert short_oid("aaa111bbb") == "aaa111b"
+    assert short_oid("abc") == "abc"
+    assert oid_label("demo12-deadbeef") == "demo12"
+    assert oid_label("abc") == "abc"
+}
+
+test "update jumps to first and last frames" {
+    let state = State { title: "demo", frames: tiny_frames(), idx: 0, playing: true, tick: 0 }
+    assert update(mut state, .Last) is .Redraw
+    assert state.idx == 1 && !state.playing
+    assert update(mut state, .First) is .Redraw
+    assert state.idx == 0 && !state.playing
+    let empty = State { title: "empty", frames: [], idx: 0, playing: false, tick: 0 }
+    assert update(mut empty, .Last) is .Redraw
+    assert empty.idx == 0
 }
