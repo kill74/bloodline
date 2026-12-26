@@ -8,12 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Player UI: the chart now draws sub-cell partial blocks on its top edge and
-  spreads short histories across the full plot width; its panel header shows
-  a live `now`/`peak` readout. Press `m` to switch the chart between LOC and
-  files. Breakdown bars are color-coded per block (directory, extension,
-  author), the header shows the playback speed, and the footer hints adapt
-  to the terminal width (with the commit span on wide terminals) instead of
+- Player UI: the default chart is now a commit-churn pulse — additions rise
+  above the zero line in an emerald gradient, deletions drop below it in
+  rose, the current frame is pale ice, and future commits are a faint ghost
+  skyline — replacing the cumulative area chart as the default view. `m`
+  cycles the chart between churn, LOC, and files; the cumulative views keep
+  sub-cell partial blocks, full-width short histories, and a live
+  `now`/`peak` readout (the pulse header shows the add/delete peaks).
+  Breakdown bars are color-coded per block (directory, extension, author),
+  the header shows the playback speed, and the footer hints adapt to the
+  terminal width (with the commit span on wide terminals) instead of
   repeating the frame counter. `+`/`-` change playback speed (0.5x, 1x, 2x,
   4x).
 

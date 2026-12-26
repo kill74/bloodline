@@ -1,9 +1,9 @@
 # bloodline
 
 **Watch a codebase grow up.** `bloodline` replays a Git repository's history
-as a timelapse — files, lines of code, and directory/language share evolving
-commit by commit — in a fast terminal player, with headless `--stats` /
-`--export` modes for scripting.
+as a timelapse — files, lines of code, commit churn, and directory/language
+share evolving commit by commit — in a fast terminal player, with headless
+`--stats` / `--export` modes for scripting.
 
 Written in [Blood](https://github.com/anomalyco/blood) on top of its
 pure-Blood read-only `pkg/git` library: no shelling out to `git`, no network,
@@ -25,9 +25,9 @@ bloodline --demo
 ```
 
 In the player: `space` play/pause, `←`/`→` (or `n`/`p`, `j`/`k`, `l`/`h`)
-step, `g`/`G` jump to the first/last commit, `m` switches the chart between
-LOC and files, `+`/`-` change playback speed, `q` quits. Piped stdout
-prints the summary instead.
+step, `g`/`G` jump to the first/last commit, `m` cycles the chart between
+commit churn (the default pulse), LOC, and files, `+`/`-` change playback
+speed, `q` quits. Piped stdout prints the summary instead.
 
 ## CLI
 
