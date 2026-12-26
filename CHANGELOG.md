@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Player UI: the chart now draws sub-cell partial blocks on its top edge and
+  spreads short histories across the full plot width; its panel header shows
+  a live `now`/`peak` readout. Press `m` to switch the chart between LOC and
+  files. Breakdown bars are color-coded per block (directory, extension,
+  author), the header shows the playback speed, and the footer hints adapt
+  to the terminal width (with the commit span on wide terminals) instead of
+  repeating the frame counter. `+`/`-` change playback speed (0.5x, 1x, 2x,
+  4x).
+
 ## [0.2.1] - 2026-12-25
 
 ### Changed

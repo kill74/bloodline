@@ -25,7 +25,8 @@ bloodline --demo
 ```
 
 In the player: `space` play/pause, `←`/`→` (or `n`/`p`, `j`/`k`, `l`/`h`)
-step, `g`/`G` jump to the first/last commit, `q` quits. Piped stdout
+step, `g`/`G` jump to the first/last commit, `m` switches the chart between
+LOC and files, `+`/`-` change playback speed, `q` quits. Piped stdout
 prints the summary instead.
 
 ## CLI
