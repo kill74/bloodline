@@ -1,18 +1,25 @@
 namespace bloodline.player
 
 /// Messages that drive the player: ticker (from the forked clock task),
-/// buttons, and quit.
+/// keys, and quit.
 @derive(Copy)
-pub enum Msg { Tick, Next, Prev, First, Last, PlayPause, Quit }
+pub enum Msg { Tick, Next, Prev, First, Last, PlayPause, CycleMetric, SpeedUp, SpeedDown, Quit }
+
+/// Which cumulative series the chart plots (`m` toggles it).
+@derive(Copy)
+pub enum Metric { Loc, Files }
 
 /// Whole player state. `frames` is the immutable timeline; `idx` is the
-/// frame currently on screen.
+/// frame currently on screen; `speed` is the playback rate in half-steps
+/// (1 = 0.5x, 2 = 1x, 4 = 2x, 8 = 4x).
 pub struct State {
     pub title: str
     pub frames: Vec<bloodline.timeline.Frame>
     pub idx: u64
     pub playing: bool
     pub tick: u64
+    pub metric: Metric
+    pub speed: u64
 }
 
 @derive(Copy)
@@ -26,6 +33,10 @@ priv struct Plot { cols: u64, rows: u64 }
 @derive(Copy)
 priv struct Skin {
     priv accent: tui.Color = tui.Color {}
+    priv ext_color: tui.Color = tui.Color {}
+    priv author_color: tui.Color = tui.Color {}
+    priv title: tui.Color = tui.Color {}
+    priv title_attrs: u16 = 0u16
     priv text: tui.Color = tui.Color {}
     priv quiet: tui.Color = tui.Color {}
     priv faint: tui.Color = tui.Color {}
@@ -37,12 +48,17 @@ priv struct Skin {
 }
 
 priv fn skin_from(th: tui.Theme) -> Skin {
-    // Text/border/surface pens follow the theme; accent and the semantic
-    // ok/danger pens are pinned RGB (the app always runs the Dark theme, and
-    // the stock Dark accent reads salmon-red on truecolor terminals — alarms
-    // must stay red and accents cyan regardless of the theme's mood).
+    // Text/border/surface pens follow the theme; accent, the breakdown hues,
+    // and the semantic ok/danger pens are pinned RGB (the app always runs the
+    // Dark theme, and the stock Dark accent reads salmon-red on truecolor
+    // terminals — alarms must stay red and accents cyan regardless of the
+    // theme's mood).
     Skin {
         accent: tui.Color.rgb(34, 211, 238),
+        ext_color: tui.Color.rgb(45, 212, 191),
+        author_color: tui.Color.rgb(167, 139, 250),
+        title: th.title.foreground,
+        title_attrs: th.title.attributes,
         text: th.text.foreground,
         quiet: th.quiet.foreground,
         faint: th.faint.foreground,
@@ -96,27 +112,100 @@ priv fn top_color(permille: u64) -> tui.Color {
     tui.Color.rgb(lerp_ch(r, 255, 550).to_u8(), lerp_ch(g, 255, 550).to_u8(), lerp_ch(b, 255, 550).to_u8())
 }
 
+/// Chart panel title for the active series.
+pub fn metric_title(metric: Metric) -> str {
+    match metric {
+        .Loc => "loc over time"
+        .Files => "files over time"
+    }
+}
+
+/// Playback rate label for `speed` (half-steps: 1 = 0.5x, 2 = 1x, 4 = 2x, 8 = 4x).
+pub fn speed_label(speed: u64) -> str {
+    match speed {
+        1 => "0.5x"
+        2 => "1x"
+        4 => "2x"
+        8 => "4x"
+        _ => "1x"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested)
 // ---------------------------------------------------------------------------
 
-priv fn frame_loc(frames: Vec<bloodline.timeline.Frame>, idx: u64) -> u64 {
+priv fn frame_value(frames: Vec<bloodline.timeline.Frame>, idx: u64, metric: Metric) -> u64 {
     match frames.get_view(idx) {
-        .Some(frame) => frame.loc
+        .Some(frame) => match metric {
+            .Loc => frame.loc
+            .Files => frame.files
+        }
         .None => 0
     }
 }
 
-/// Max LOC across frames[0..count).
-priv fn peak_loc(frames: Vec<bloodline.timeline.Frame>, count: u64) -> u64 {
+/// Max value of `metric` across frames[0..count).
+priv fn peak_value(frames: Vec<bloodline.timeline.Frame>, count: u64, metric: Metric) -> u64 {
     let peak: u64 = 0
     for i in 0..count {
-        let value = frame_loc(frames, i)
+        let value = frame_value(frames, i, metric)
         if value > peak {
             peak = value
         }
     }
     peak
+}
+
+/// Max LOC across frames[0..count).
+priv fn peak_loc(frames: Vec<bloodline.timeline.Frame>, count: u64) -> u64 {
+    peak_value(frames, count, .Loc)
+}
+
+/// Value of bucket `col` of `cols` over frames[0..count) for `metric`.
+/// Histories shorter than the plot are spread across the full width with
+/// linear interpolation between frames (a flat line for one frame); denser
+/// histories take the peak of the frames that fall in each bucket.
+priv fn bucket_value(
+    frames: Vec<bloodline.timeline.Frame>,
+    count: u64,
+    cols: u64,
+    col: u64,
+    metric: Metric,
+) -> u64 {
+    if count == 0 || cols == 0 {
+        return 0
+    }
+    if count == 1 {
+        return frame_value(frames, 0, metric)
+    }
+    if count <= cols {
+        let span = cols - 1
+        let x = col * (count - 1)
+        let i = x / span
+        let frac = x % span
+        let base = frame_value(frames, i, metric)
+        if frac == 0 {
+            return base
+        }
+        let next = frame_value(frames, i + 1, metric)
+        if next >= base {
+            base + (next - base) * frac / span
+        } else {
+            base - (base - next) * frac / span
+        }
+    } else {
+        let start = col * count / cols
+        let end = (col + 1) * count / cols
+        let best: u64 = 0
+        for i in start..end {
+            let value = frame_value(frames, i, metric)
+            if value > best {
+                best = value
+            }
+        }
+        best
+    }
 }
 
 /// LOC of bucket `col` of `cols` over frames[0..count).
@@ -126,25 +215,7 @@ priv fn bucket_loc(
     cols: u64,
     col: u64,
 ) -> u64 {
-    if count == 0 || cols == 0 {
-        return 0
-    }
-    if count <= cols {
-        if col < count {
-            return frame_loc(frames, col)
-        }
-        return 0
-    }
-    let start = col * count / cols
-    let end = (col + 1) * count / cols
-    let best: u64 = 0
-    for i in start..end {
-        let value = frame_loc(frames, i)
-        if value > best {
-            best = value
-        }
-    }
-    best
+    bucket_value(frames, count, cols, col, .Loc)
 }
 
 /// Compact axis label: `6.4k`, `1.2M`, or the plain number under 1000.
@@ -236,6 +307,48 @@ priv fn column_heights_peak(
     out
 }
 
+/// Column levels in eighths of a cell (0..=rows*8) for the area chart of
+/// `metric` over frames[0..upto+1), sampled into `cols` buckets and scaled
+/// to `rows` cells. Sub-cell levels let the top edge draw partial blocks
+/// (▁▂▃▄▅▆▇) instead of stair-stepping.
+pub fn column_eighths(
+    frames: Vec<bloodline.timeline.Frame>,
+    upto: u64,
+    cols: u64,
+    rows: u64,
+    metric: Metric,
+) -> Vec<u64> {
+    let count = if upto + 1 < frames.len() { upto + 1 } else { frames.len() }
+    let peak = peak_value(frames, count, metric)
+    column_eighths_peak(frames, count, cols, rows, peak, metric)
+}
+
+priv fn column_eighths_peak(
+    frames: Vec<bloodline.timeline.Frame>,
+    count: u64,
+    cols: u64,
+    rows: u64,
+    peak: u64,
+    metric: Metric,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(cols)
+    if rows == 0 || cols == 0 {
+        return out
+    }
+    let top = rows * 8
+    for c in 0..cols {
+        let value = bucket_value(frames, count, cols, c, metric)
+        if value == 0 || peak == 0 {
+            out.push(0)
+        } else {
+            let scaled = value * top / peak
+            let e = if scaled == 0 { 1 } else if scaled > top { top } else { scaled }
+            out.push(e)
+        }
+    }
+    out
+}
+
 /// Plain-text chart (bottom-up rows), used by tests and the text fallback.
 pub fn chart_text(frames: Vec<bloodline.timeline.Frame>, upto: u64, cols: u64, rows: u64) -> str {
     let heights = column_heights(frames, upto, cols, rows)
@@ -274,6 +387,23 @@ pub fn scrub_text(total: u64, idx: u64, width: u64) -> str {
         }
     }
     out
+}
+
+/// Plot column that holds frame `idx` of `total` in a `cols`-column chart.
+/// Short histories use the full width with the playhead between endpoints;
+/// dense histories map each frame into its sampling bucket. Never traps.
+pub fn playhead_col(total: u64, idx: u64, cols: u64) -> u64 {
+    if cols == 0 {
+        return 0
+    }
+    let col = if total <= 1 {
+        cols - 1
+    } else if total <= cols {
+        idx * (cols - 1) / (total - 1)
+    } else {
+        ((idx + 1) * cols - 1) / total
+    }
+    if col >= cols { cols - 1 } else { col }
 }
 
 /// Share rows as text (tests assert content; `shares_block` is the rich renderer).
@@ -351,6 +481,21 @@ priv fn frac_glyph(eighths: u64) -> str {
     }
 }
 
+/// Lower-eighths block glyph for a sub-cell fill of 1..=8 (space for 0).
+pub fn lower_glyph(eighths: u64) -> str {
+    match eighths {
+        1 => "▁",
+        2 => "▂",
+        3 => "▃",
+        4 => "▄",
+        5 => "▅",
+        6 => "▆",
+        7 => "▇",
+        8 => "█",
+        _ => " ",
+    }
+}
+
 /// First 7 chars of an oid (whole oid when shorter — never traps).
 pub fn short_oid(oid: str) -> str {
     if oid.len() >= 7 { oid[0..7].clone() } else { oid.clone() }
@@ -425,6 +570,8 @@ fn draw_header(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
         if s.frames.len() > 0 && cols >= 56 {
             v.text("${s.idx + 1}/${s.frames.len()}", tui.TextOptions { foreground: skin.quiet })
             v.rich(tui.TextOptions {}) { mut v =>
+                v.span(speed_label(s.speed), tui.Style { foreground: skin.quiet })
+                v.span(" · ", tui.Style { foreground: skin.border })
                 v.span(state_glyph, tui.Style { foreground: state_color, bold: true })
                 v.span(state_label, tui.Style { foreground: skin.text, bold: true })
             }
@@ -479,11 +626,28 @@ fn draw_metrics_line(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
     }
 }
 
+/// Panel heading: styled title left, quiet readout right, then a rule
+/// (matches `tui.kit.panel`, with room for the live readout).
+fn draw_panel_header(mut v: tui.View<Msg>, title: str, right: str, skin: Skin) {
+    v.row(tui.Box { gap: 1, width: .Fill, height: .fixed(1) }) { mut v =>
+        v.text(
+            title,
+            tui.TextOptions { foreground: skin.title, attributes: skin.title_attrs, bold: true },
+        )
+        v.spacer(.Fill, .fixed(1))
+        if right != "" {
+            v.text(right, tui.TextOptions { foreground: skin.quiet })
+        }
+    }
+    v.divider(foreground: skin.border, border: .Single)
+}
+
 /// The area chart: the FULL history at a fixed scale (so playback never
-/// rescales), past columns filled with a height gradient and a bright top
-/// contour, future columns as a faint outline of where the code is headed,
-/// and the playhead column picked out in pale ice with a ▼ on the axis.
-/// Below: baseline, progress bar with percent, and the date endpoints.
+/// rescales), past columns filled with a height gradient, a bright top
+/// contour, and sub-cell partial blocks on the top edge, future columns as
+/// a faint outline of where the code is headed, and the playhead column
+/// picked out in pale ice with a ▼ on the axis. Plots `s.metric` (LOC or
+/// files). Below: baseline, progress bar with percent, and date endpoints.
 /// A degenerate plot falls back to the plain-text chart + scrubber.
 fn draw_chart_panel(mut v: tui.View<Msg>, s: State, plot: Plot, skin: Skin) {
     let rows = plot.rows
@@ -496,14 +660,13 @@ fn draw_chart_panel(mut v: tui.View<Msg>, s: State, plot: Plot, skin: Skin) {
         }
         return
     }
-    let peak = peak_loc(s.frames, total)
-    let heights = column_heights_peak(s.frames, total, cols, rows, peak)
-    let play_col = if total <= cols { s.idx } else { s.idx * cols / total }
-    let play_col = if play_col >= cols { cols - 1 } else { play_col }
+    let peak = peak_value(s.frames, total, s.metric)
+    // Full history at a fixed scale, so past/future share one vertical scale.
+    let levels = column_eighths(s.frames, total - 1, cols, rows, s.metric)
+    let play_col = playhead_col(total, s.idx, cols)
     let mid_row = (rows + 1) / 2
     v.rich(tui.TextOptions {}) { mut v =>
-        let r0 = rows
-        let r = r0
+        let r = rows
         while r >= 1 {
             let label = if r == rows {
                 axis_label(peak, 6)
@@ -517,24 +680,27 @@ fn draw_chart_panel(mut v: tui.View<Msg>, s: State, plot: Plot, skin: Skin) {
             v.span(label, tui.Style { foreground: skin.quiet })
             v.span(" │", tui.Style { foreground: skin.faint })
             let body_color = ramp_color(r * 1000 / rows)
+            let base = (r - 1) * 8
             for c in 0..cols {
-                let h = heights.get_cloned(c) ?? 0
+                let e = levels.get_cloned(c) ?? 0
+                let raw_cell = if e > base { e - base } else { 0 }
+                let cell = if raw_cell > 8 { 8 } else { raw_cell }
                 let future = c > play_col
                 let play = c == play_col
-                if h >= r && !(future && r < h) {
-                    if play {
-                        v.span("█", tui.Style { foreground: top_color(1000) })
-                    } else if r == h {
-                        if future {
-                            v.span("█", tui.Style { foreground: skin.faint })
-                        } else {
-                            v.span("█", tui.Style { foreground: top_color(h * 1000 / rows) })
-                        }
-                    } else {
-                        v.span("█", tui.Style { foreground: body_color })
-                    }
-                } else {
+                let is_top = cell > 0 && e <= r * 8
+                if cell == 0 || (future && !is_top) {
                     v.span(" ", tui.Style {})
+                } else if play {
+                    v.span(lower_glyph(cell), tui.Style { foreground: top_color(1000) })
+                } else if future {
+                    v.span(lower_glyph(cell), tui.Style { foreground: skin.faint })
+                } else if is_top {
+                    v.span(
+                        lower_glyph(cell),
+                        tui.Style { foreground: top_color(e * 1000 / (rows * 8)) },
+                    )
+                } else {
+                    v.span("█", tui.Style { foreground: body_color })
                 }
             }
             v.span("\n", tui.Style {})
@@ -604,6 +770,7 @@ fn draw_share_row(
     block_total: u64,
     inner_w: u64,
     rank: u64,
+    color: tui.Color,
     skin: Skin,
 ) {
     let raw_key = if share.key == "" { "(root)" } else { share.key }
@@ -635,9 +802,9 @@ fn draw_share_row(
         for _ in 0..full {
             filled.push("█")
         }
-        v.span(filled, tui.Style { foreground: skin.accent })
+        v.span(filled, tui.Style { foreground: color })
         if eighths > 0 {
-            v.span(frac_glyph(eighths), tui.Style { foreground: skin.accent })
+            v.span(frac_glyph(eighths), tui.Style { foreground: color })
         }
         let rest = ""
         for _ in 0..track {
@@ -647,14 +814,16 @@ fn draw_share_row(
     }
 }
 
-/// One breakdown block: accent section header with the block total right,
-/// then the top `limit` entries (`shares_text` fallback on degenerate width).
+/// One breakdown block: color-coded section header with the block total
+/// right, then the top `limit` entries (`shares_text` fallback on degenerate
+/// width).
 fn shares_block(
     mut v: tui.View<Msg>,
     label: str,
     shares: Vec<bloodline.timeline.Share>,
     limit: u64,
     inner_w: u64,
+    color: tui.Color,
     skin: Skin,
 ) {
     let block_total: u64 = 0
@@ -663,7 +832,10 @@ fn shares_block(
         block_total += share.loc
     }
     v.row(tui.Box { gap: 1, height: .fixed(1) }) { mut v =>
-        v.text(label, tui.TextOptions { bold: true, foreground: skin.accent })
+        v.rich(tui.TextOptions {}) { mut v =>
+            v.span("▍ ", tui.Style { foreground: color, bold: true })
+            v.span(label, tui.Style { foreground: color, bold: true })
+        }
         v.spacer(.Fill, .fixed(1))
         v.text(format_grouped(block_total), tui.TextOptions { foreground: skin.quiet })
     }
@@ -672,14 +844,14 @@ fn shares_block(
         return
     }
     if inner_w < 8 {
-        v.text(shares_text(shares, limit), tui.TextOptions { foreground: skin.accent })
+        v.text(shares_text(shares, limit), tui.TextOptions { foreground: color })
         return
     }
     let max_loc = shares[0].loc
     let shown = if limit < shares.len() { limit } else { shares.len() }
     for i in 0..shown {
         let .Some(share) = shares.get_view(i) else { continue }
-        draw_share_row(mut v, share, max_loc, block_total, inner_w, i, skin)
+        draw_share_row(mut v, share, max_loc, block_total, inner_w, i, color, skin)
     }
 }
 
@@ -689,11 +861,11 @@ fn draw_breakdown(mut v: tui.View<Msg>, s: State, inner_w: u64, limits: (u64, u6
     match s.frames.get_view(s.idx) {
         .Some(frame) => {
             let (d_lim, e_lim, a_lim) = limits
-            shares_block(mut v, "DIRECTORY", frame.by_dir, d_lim, inner_w, skin)
+            shares_block(mut v, "DIRECTORY", frame.by_dir, d_lim, inner_w, skin.accent, skin)
             v.spacer(.Hug, .Fill)
-            shares_block(mut v, "EXTENSION", frame.by_ext, e_lim, inner_w, skin)
+            shares_block(mut v, "EXTENSION", frame.by_ext, e_lim, inner_w, skin.ext_color, skin)
             v.spacer(.Hug, .Fill)
-            shares_block(mut v, "AUTHOR", frame.by_author, a_lim, inner_w, skin)
+            shares_block(mut v, "AUTHOR", frame.by_author, a_lim, inner_w, skin.author_color, skin)
         }
         .None => {
             v.text("—", tui.TextOptions { foreground: skin.quiet })
@@ -707,19 +879,51 @@ fn draw_hint(mut v: tui.View<Msg>, key: str, label: str, skin: Skin) {
     v.span(" ${label}   ", tui.Style { foreground: skin.quiet })
 }
 
-/// Footer: key hints left (the keys programmers actually reach for), frame
-/// position right.
-fn draw_footer(mut v: tui.View<Msg>, s: State, skin: Skin) {
+/// Footer: responsive key hints left, commit span (wide) or commit count
+/// right. Thresholds assume the 2-cell content padding and keep every hint
+/// inside the row without clipping; the frame counter lives in the header.
+fn draw_footer(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
+    let total = s.frames.len()
+    let right_text = if total == 0 {
+        ""
+    } else if cols >= 99 {
+        match s.frames.get_view(0) {
+            .Some(first) => match s.frames.get_view(total - 1) {
+                .Some(last) => "${bloodline.output.format_date(first.timestamp)} → ${bloodline.output.format_date(last.timestamp)}"
+                .None => ""
+            }
+            .None => ""
+        }
+    } else if (cols >= 86 && cols < 99) || (cols >= 46 && cols < 69) {
+        "${total} commits"
+    } else {
+        ""
+    }
     v.row(tui.Box { gap: 1, width: .Fill, height: .fixed(1) }) { mut v =>
         v.rich(tui.TextOptions {}) { mut v =>
-            draw_hint(mut v, "space", "play/pause", skin)
-            draw_hint(mut v, "←→", "step", skin)
-            draw_hint(mut v, "g/G", "home/end", skin)
-            draw_hint(mut v, "q", "quit", skin)
+            if cols >= 75 {
+                draw_hint(mut v, "space", "play/pause", skin)
+                draw_hint(mut v, "←→", "step", skin)
+                draw_hint(mut v, "g/G", "ends", skin)
+                draw_hint(mut v, "m", "metric", skin)
+                draw_hint(mut v, "+/-", "speed", skin)
+                draw_hint(mut v, "q", "quit", skin)
+            } else if cols >= 69 {
+                draw_hint(mut v, "space", "play", skin)
+                draw_hint(mut v, "←→", "step", skin)
+                draw_hint(mut v, "g/G", "ends", skin)
+                draw_hint(mut v, "m", "metric", skin)
+                draw_hint(mut v, "+/-", "speed", skin)
+                draw_hint(mut v, "q", "quit", skin)
+            } else {
+                draw_hint(mut v, "space", "play", skin)
+                draw_hint(mut v, "←→", "step", skin)
+                draw_hint(mut v, "q", "quit", skin)
+            }
         }
         v.spacer(.Fill, .fixed(1))
-        if s.frames.len() > 0 {
-            v.text("${s.idx + 1}/${s.frames.len()}", tui.TextOptions { foreground: skin.quiet })
+        if right_text != "" {
+            v.text(right_text, tui.TextOptions { foreground: skin.quiet })
         }
     }
 }
@@ -747,25 +951,44 @@ fn draw(s: State, mut v: tui.View<Msg>) {
         rows: if panels_h > 7 { panels_h - 7 } else { 2 },
     }
     let limits = block_limits(sat_sub(panels_h, 4))
+    let total = s.frames.len()
+    let peak = peak_value(s.frames, total, s.metric)
+    let now = frame_value(s.frames, s.idx, s.metric)
+    let chart_right = if total > 0 && left_w >= 42 {
+        "now ${format_grouped(now)} · peak ${format_grouped(peak)}"
+    } else {
+        ""
+    }
+    let breakdown_right = if total > 0 && right_w >= 34 { "by loc" } else { "" }
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         draw_header(mut v, s, skin, cols)
         v.col(tui.Box { padding: tui.Insets.x(1), width: .Fill, height: .Fill, gap: 1 }) { mut v =>
             draw_meta_line(mut v, s, skin, cols)
             draw_metrics_line(mut v, s, skin, cols)
             v.row(tui.Box { gap: 1, width: .Fill, height: .Fill }) { mut v =>
-                tui.kit.panel(mut v, "chart", "loc over time", tui.Box { width: .Fill, height: .Fill, border: .Rounded, clip: true }) { mut v =>
+                let chart_box = tui.kit.resolve_panel_box(
+                    tui.Box { width: .Fill, height: .Fill, border: .Rounded, clip: true },
+                    v.theme(),
+                )
+                v.col_keyed("chart", chart_box) { mut v =>
+                    draw_panel_header(mut v, metric_title(s.metric), chart_right, skin)
                     draw_chart_panel(mut v, s, plot, skin)
                 }
-                tui.kit.panel(
-                    mut v,
-                    "breakdown",
-                    "breakdown",
-                    tui.Box { width: .Fixed { cells: right_w.to_u16() }, height: .Fill, border: .Rounded, clip: true },
-                ) { mut v =>
+                let right_box = tui.kit.resolve_panel_box(
+                    tui.Box {
+                        width: .Fixed { cells: right_w.to_u16() },
+                        height: .Fill,
+                        border: .Rounded,
+                        clip: true,
+                    },
+                    v.theme(),
+                )
+                v.col_keyed("breakdown", right_box) { mut v =>
+                    draw_panel_header(mut v, "breakdown", breakdown_right, skin)
                     draw_breakdown(mut v, s, right_inner, limits, skin)
                 }
             }
-            draw_footer(mut v, s, skin)
+            draw_footer(mut v, s, skin, cols)
         }
     }
 }
@@ -777,19 +1000,52 @@ fn step_next(mut s: State) {
     s.playing = false
 }
 
+fn speed_up(current: u64) -> u64 {
+    match current {
+        1 => 2
+        2 => 4
+        4 => 8
+        _ => 8
+    }
+}
+
+fn speed_down(current: u64) -> u64 {
+    match current {
+        8 => 4
+        4 => 2
+        2 => 1
+        _ => 1
+    }
+}
+
 fn update(mut s: State, msg: Msg) -> tui.Action {
     match msg {
         .Tick => {
             s.tick += 1
-            if s.playing {
-                if s.idx + 1 < s.frames.len() {
-                    s.idx += 1
-                } else {
-                    s.playing = false
-                }
-                .Redraw
-            } else {
+            if !s.playing {
                 .None
+            } else {
+                // speed counts half-steps: 1 = 0.5x (every other tick),
+                // 2 = 1x, 4 = 2x, 8 = 4x frames per tick.
+                let per_tick = if s.speed == 1 {
+                    if s.tick % 2 == 0 { 1 } else { 0 }
+                } else {
+                    s.speed / 2
+                }
+                if per_tick == 0 {
+                    .None
+                } else {
+                    let total = s.frames.len()
+                    if total == 0 {
+                        s.playing = false
+                    } else if s.idx + per_tick >= total {
+                        s.idx = total - 1
+                        s.playing = false
+                    } else {
+                        s.idx += per_tick
+                    }
+                    .Redraw
+                }
             }
         }
         .Next => {
@@ -826,6 +1082,21 @@ fn update(mut s: State, msg: Msg) -> tui.Action {
             }
             .Redraw
         }
+        .CycleMetric => {
+            s.metric = match s.metric {
+                .Loc => Metric.Files
+                .Files => Metric.Loc
+            }
+            .Redraw
+        }
+        .SpeedUp => {
+            s.speed = speed_up(s.speed)
+            .Redraw
+        }
+        .SpeedDown => {
+            s.speed = speed_down(s.speed)
+            .Redraw
+        }
         .Quit => .Quit,
     }
 }
@@ -849,6 +1120,16 @@ fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
         update(mut s, .First)
     } else if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) || tui.matches_chord(tui.chord('G', 0), ev) {
         update(mut s, .Last)
+    } else if tui.matches_chord(tui.chord('m', 0), ev) {
+        update(mut s, .CycleMetric)
+    } else if tui.matches_chord(tui.chord('+', 0), ev)
+        || tui.matches_chord(tui.chord('=', 0), ev)
+        || tui.matches_chord(tui.chord('=', terminal.MOD_SHIFT), ev) {
+        update(mut s, .SpeedUp)
+    } else if tui.matches_chord(tui.chord('-', 0), ev)
+        || tui.matches_chord(tui.chord('_', 0), ev)
+        || tui.matches_chord(tui.chord('-', terminal.MOD_SHIFT), ev) {
+        update(mut s, .SpeedDown)
     } else {
         .None
     }
@@ -890,7 +1171,7 @@ pub fn play(move title: str, move frames: Vec<bloodline.timeline.Frame>) -> u8 n
     defer std.sync.Channel.release(inbox)
     let sink = inbox.sink()
     let waker = wake.waker()
-    let state = State { title, frames, idx: 0, playing: true, tick: 0 }
+    let state = State { title, frames, idx: 0, playing: true, tick: 0, metric: .Loc, speed: 2 }
     let status: i32 = 1
     scope {
         let worker = fork {
@@ -920,6 +1201,35 @@ pub fn play(move title: str, move frames: Vec<bloodline.timeline.Frame>) -> u8 n
 // Tests
 // ---------------------------------------------------------------------------
 
+priv fn one_frame() -> Vec<bloodline.timeline.Frame> {
+    let facts: Vec<bloodline.timeline.CommitFacts> = [
+        bloodline.timeline.CommitFacts {
+            oid: "solo111",
+            timestamp: 1704103200,
+            author: "Ada",
+            author_email: "",
+            summary: "solo",
+            changes: [bloodline.timeline.Change { path: "a.txt", kind: .Added, new_lines: 7 }],
+        },
+    ]
+    bloodline.timeline.build_from([], "", facts, 1)
+}
+
+priv fn many_frames(count: u64) -> Vec<bloodline.timeline.Frame> {
+    let facts: Vec<bloodline.timeline.CommitFacts> = Vec.with_capacity(count)
+    for i in 0..count {
+        facts.push(bloodline.timeline.CommitFacts {
+            oid: "f${i}",
+            timestamp: 1704103200 + i.to_i64() * 86400,
+            author: "Ada",
+            author_email: "",
+            summary: "step ${i}",
+            changes: [bloodline.timeline.Change { path: "a.txt", kind: .Added, new_lines: i + 1 }],
+        })
+    }
+    bloodline.timeline.build_from([], "", facts, 1)
+}
+
 priv fn tiny_frames() -> Vec<bloodline.timeline.Frame> {
     let facts: Vec<bloodline.timeline.CommitFacts> = [
         bloodline.timeline.CommitFacts {
@@ -943,7 +1253,7 @@ priv fn tiny_frames() -> Vec<bloodline.timeline.Frame> {
 }
 
 test "update ticks, steps, and restarts playback" {
-    let state = State { title: "demo", frames: tiny_frames(), idx: 0, playing: true, tick: 0 }
+    let state = State { title: "demo", frames: tiny_frames(), idx: 0, playing: true, tick: 0, metric: .Loc, speed: 2 }
     assert update(mut state, .Tick) is .Redraw
     assert state.idx == 1
     assert update(mut state, .Tick) is .Redraw
@@ -963,12 +1273,16 @@ test "chart_text and scrubber render the playhead" {
     assert scrub.contains("●")
 }
 
-test "column_heights scales to the peak and respects cols" {
+test "column_heights spreads short histories across the width" {
     let frames = tiny_frames()
     let heights = column_heights(frames, 1, 4, 6)
     assert heights.len() == 4
-    // frames[0]=2 loc, frames[1]=5 loc; 2 buckets into 4 cols -> [2, 5] scaled by 6/5
-    assert heights[0] == 2 && heights[1] == 6
+    // frames[0]=2 loc, frames[1]=5 loc interpolate across the 4 columns to
+    // [2, 3, 4, 5], then scale by the peak to 6 rows -> [2, 3, 4, 6].
+    assert heights[0] == 2 && heights[1] == 3 && heights[2] == 4 && heights[3] == 6
+    let eighths = column_eighths(frames, 1, 4, 6, .Loc)
+    assert eighths.len() == 4
+    assert eighths[0] == 19 && eighths[1] == 28 && eighths[2] == 38 && eighths[3] == 48
 }
 
 test "axis and grouped numbers format" {
@@ -992,7 +1306,7 @@ test "shares_text lists keys and locs" {
 }
 
 test "draw shows the current frame in the headless harness" {
-    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0 }
+    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0, metric: .Loc, speed: 2 }
     let app = tui.TestApp.new<Msg>(100, 30)
     app.draw { mut v => draw(state, mut v) }
     assert app.contains("bloodline — demo")
@@ -1001,11 +1315,11 @@ test "draw shows the current frame in the headless harness" {
 }
 
 test "draw survives a tiny terminal and empty frames" {
-    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0 }
+    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0, metric: .Loc, speed: 2 }
     let app = tui.TestApp.new<Msg>(40, 12)
     app.draw { mut v => draw(state, mut v) }
     assert app.contains("bloodline — demo")
-    let empty = State { title: "empty", frames: [], idx: 0, playing: false, tick: 0 }
+    let empty = State { title: "empty", frames: [], idx: 0, playing: false, tick: 0, metric: .Loc, speed: 2 }
     let app2 = tui.TestApp.new<Msg>(100, 30)
     app2.draw { mut v => draw(empty, mut v) }
     assert app2.contains("no commits in this range")
@@ -1025,7 +1339,7 @@ test "draw clamps share keys to the panel width" {
         },
     ]
     let frames = bloodline.timeline.build_from([], "", facts, 1)
-    let state = State { title: "demo", frames, idx: 0, playing: false, tick: 0 }
+    let state = State { title: "demo", frames, idx: 0, playing: false, tick: 0, metric: .Loc, speed: 2 }
     let app = tui.TestApp.new<Msg>(88, 30)
     app.draw { mut v => draw(state, mut v) }
     let text = app.text()
@@ -1076,13 +1390,94 @@ test "block limits fit the panel height budget" {
     assert oid_label("abc") == "abc"
 }
 
+test "playhead column follows the frame and stays in range" {
+    assert playhead_col(0, 0, 10) == 9
+    assert playhead_col(1, 0, 10) == 9
+    assert playhead_col(2, 0, 10) == 0
+    assert playhead_col(2, 1, 10) == 9
+    assert playhead_col(60, 0, 34) == 0
+    assert playhead_col(60, 14, 34) == 8
+    assert playhead_col(60, 59, 34) == 33
+    assert playhead_col(10, 3, 0) == 0
+    let prev: u64 = 0
+    for i in 0..60 {
+        let c = playhead_col(60, i, 34)
+        assert c >= prev && c < 34
+        prev = c
+    }
+}
+
+test "single-frame and file-series chart levels" {
+    let frames = one_frame()
+    let heights = column_heights(frames, 0, 4, 6)
+    assert heights.len() == 4
+    assert heights[0] == 6 && heights[3] == 6
+    let file_levels = column_eighths(tiny_frames(), 1, 4, 6, .Files)
+    assert file_levels[0] == 48 && file_levels[3] == 48
+    assert metric_title(.Loc) == "loc over time"
+    assert metric_title(.Files) == "files over time"
+    assert lower_glyph(0) == " "
+    assert lower_glyph(1) == "▁"
+    assert lower_glyph(4) == "▄"
+    assert lower_glyph(8) == "█"
+}
+
+test "metric toggle switches the chart series" {
+    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0, metric: .Loc, speed: 2 }
+    assert update(mut state, .CycleMetric) is .Redraw
+    assert state.metric is .Files
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("files over time")
+    assert app.contains("now 1 · peak 1")
+    assert update(mut state, .CycleMetric) is .Redraw
+    assert state.metric is .Loc
+}
+
+test "speed steps frames faster and 0.5x advances every other tick" {
+    let state = State { title: "demo", frames: many_frames(8), idx: 0, playing: true, tick: 0, metric: .Loc, speed: 2 }
+    assert update(mut state, .SpeedUp) is .Redraw
+    assert state.speed == 4 && speed_label(state.speed) == "2x"
+    assert update(mut state, .Tick) is .Redraw
+    assert state.idx == 2
+    assert update(mut state, .SpeedUp) is .Redraw
+    assert state.speed == 8 && speed_label(state.speed) == "4x"
+    assert update(mut state, .SpeedUp) is .Redraw
+    assert state.speed == 8
+    assert update(mut state, .Tick) is .Redraw
+    assert state.idx == 6
+    assert update(mut state, .Tick) is .Redraw
+    assert state.idx == 7 && !state.playing
+    let slow = State { title: "demo", frames: many_frames(4), idx: 0, playing: true, tick: 0, metric: .Loc, speed: 2 }
+    assert speed_label(slow.speed) == "1x"
+    assert update(mut slow, .SpeedDown) is .Redraw
+    assert slow.speed == 1 && speed_label(slow.speed) == "0.5x"
+    assert update(mut slow, .SpeedDown) is .Redraw
+    assert slow.speed == 1
+    assert update(mut slow, .Tick) is .None
+    assert slow.idx == 0
+    assert update(mut slow, .Tick) is .Redraw
+    assert slow.idx == 1
+}
+
+test "draw shows the readout, speed, and full hints" {
+    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0, metric: .Loc, speed: 4 }
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("loc over time")
+    assert app.contains("now 5 · peak 5")
+    assert app.contains("2x")
+    assert app.contains("m metric")
+    assert app.contains("+/- speed")
+}
+
 test "update jumps to first and last frames" {
-    let state = State { title: "demo", frames: tiny_frames(), idx: 0, playing: true, tick: 0 }
+    let state = State { title: "demo", frames: tiny_frames(), idx: 0, playing: true, tick: 0, metric: .Loc, speed: 2 }
     assert update(mut state, .Last) is .Redraw
     assert state.idx == 1 && !state.playing
     assert update(mut state, .First) is .Redraw
     assert state.idx == 0 && !state.playing
-    let empty = State { title: "empty", frames: [], idx: 0, playing: false, tick: 0 }
+    let empty = State { title: "empty", frames: [], idx: 0, playing: false, tick: 0, metric: .Loc, speed: 2 }
     assert update(mut empty, .Last) is .Redraw
     assert empty.idx == 0
 }
