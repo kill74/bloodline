@@ -42,6 +42,19 @@ test "draw does not trap on a 2-row terminal" {
     assert app.text().len() >= 0
 }
 
+test "churn view survives narrow terminals and short rows" {
+    for w in [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 25, 40] {
+        let state = State { title: "demo", frames: probe_frames(), idx: 0, playing: false, tick: 0, metric: .Churn, speed: 2 }
+        let app = tui.TestApp.new<Msg>(w.to_u16(), 24)
+        app.draw { mut v => draw(state, mut v) }
+        assert app.text().len() >= 0
+    }
+    let state = State { title: "demo", frames: probe_frames(), idx: 0, playing: false, tick: 0, metric: .Churn, speed: 2 }
+    let app = tui.TestApp.new<Msg>(80, 2)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.text().len() >= 0
+}
+
 test "draw survives narrow terminals without trapping" {
     // Every width in the danger band where `right_w - 4` (cols 1..3) and
     // `cols - right_w - 4` (cols 4..9) would trap under u64 subtraction.
