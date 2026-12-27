@@ -557,10 +557,10 @@ pub fn pulse_band_start(total: u64, idx: u64, cols: u64) -> u64 {
 /// Right-aligned signed axis label (`"+792"`, `"-609"`) in a fixed width.
 pub fn signed_axis_label(value: u64, plus: bool, width: u64) -> str {
     let num = format_axis_num(value)
-    let sign = if plus { "+" } else { "-" }
+    let sign = if plus { "+" } else { "−" }
     let text = "${sign}${num}"
     let out = ""
-    let pad = sat_sub(width, text.len())
+    let pad = sat_sub(width, ui.tokens.str_width_with(text, ui.tokens.WidthMethod.Unicode))
     for _ in 0..pad {
         out.push(" ")
     }
@@ -749,6 +749,21 @@ pub fn block_limits(inner_lines: u64) -> (u64, u64, u64) {
 fn draw_header(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
     let (state_glyph, state_color) = if s.playing { ("▶ ", skin.accent) } else { ("‖ ", skin.quiet) }
     let state_label = if s.playing { "playing" } else { "paused" }
+    let inner = sat_sub(cols, 2)
+    let frame_text = "${s.idx + 1}/${s.frames.len()}"
+    let show_state = s.frames.len() > 0 && cols >= 44
+    // Right group: frame counter + `speed · glyph label`; the title yields
+    // with an ellipsis instead of pushing the state off the bar.
+    let rich_w = speed_label(s.speed).len() + 3 + 2 + state_label.len()
+    let right_w = frame_text.len() + 1 + rich_w
+    let raw_budget = if show_state { sat_sub(sat_sub(inner, right_w), 2) } else { inner }
+    let title_budget = if raw_budget < 4 { 4 } else { raw_budget }
+    let title = ui.tokens.fit_with(
+        "◆ bloodline — ${s.title}",
+        title_budget,
+        ui.tokens.Cut.Right,
+        ui.tokens.WidthMethod.Unicode,
+    )
     v.row_keyed(
         "hdr",
         width: .Fill,
@@ -758,12 +773,12 @@ fn draw_header(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
         padding: .x(1),
     ) { v =>
         v.text(
-            "◆ bloodline — ${s.title}",
+            title,
             tui.TextOptions { bold: true, foreground: skin.accent },
         )
         v.spacer(.Fill, .fixed(1))
-        if s.frames.len() > 0 && cols >= 56 {
-            v.text("${s.idx + 1}/${s.frames.len()}", tui.TextOptions { foreground: skin.quiet })
+        if show_state {
+            v.text(frame_text, tui.TextOptions { foreground: skin.quiet })
             v.rich(tui.TextOptions {}) { mut v =>
                 v.span(speed_label(s.speed), tui.Style { foreground: skin.quiet })
                 v.span(" · ", tui.Style { foreground: skin.border })
@@ -793,14 +808,9 @@ fn draw_meta_line(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
 }
 
 /// Metric strip: LOC and FILES as bright numerals, churn with semantic
-/// green/red so additions and deletions read at a glance.
-fn draw_metrics_line(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
-    // Below 56 cells the strip cannot fit its segments; the meta line and
-    // panel totals still carry the numbers.
-    if cols < 56 {
-        v.spacer(.Hug, .fixed(1))
-        return
-    }
+/// green/red so additions and deletions read at a glance. A zero side is
+/// omitted (no `+0` / `−0` noise); a commit with no churn shows a quiet `0`.
+fn draw_metrics_line(mut v: tui.View<Msg>, s: State, skin: Skin) {
     let .Some(frame) = s.frames.get_view(s.idx) else {
         v.spacer(.Hug, .fixed(1))
         return
@@ -814,8 +824,21 @@ fn draw_metrics_line(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
         v.span("  │  FILES ", sep_st)
         v.span(format_grouped(frame.files), value_st)
         v.span("  │  CHURN ", sep_st)
-        v.span("+${format_grouped(frame.added_lines)}", tui.Style { foreground: skin.ok, bold: true })
-        v.span(" −${format_grouped(frame.deleted_lines)}", tui.Style { foreground: skin.danger, bold: true })
+        let has_add = frame.added_lines > 0
+        let has_del = frame.deleted_lines > 0
+        if !has_add && !has_del {
+            v.span("0", tui.Style { foreground: skin.quiet, bold: true })
+        } else {
+            if has_add {
+                v.span("+${format_grouped(frame.added_lines)}", tui.Style { foreground: skin.ok, bold: true })
+            }
+            if has_del {
+                if has_add {
+                    v.span(" ", tui.Style {})
+                }
+                v.span("−${format_grouped(frame.deleted_lines)}", tui.Style { foreground: skin.danger, bold: true })
+            }
+        }
         v.span("  │  COMMIT ", sep_st)
         v.span("${s.idx + 1}/${s.frames.len()}", value_st)
     }
@@ -1108,6 +1131,29 @@ fn draw_share_row(
     }
 }
 
+/// Fits a breakdown block header (`▍ LABEL` + total, separated by a gap) into
+/// `width` cells: the total is dropped when the label alone needs the room,
+/// and the label shortens with an ellipsis before anything can collide.
+priv fn fit_block_header(label: str, total_text: str, width: u64) -> (str, str) {
+    let body = sat_sub(width, 2)
+    let label_w = ui.tokens.str_width_with(label, ui.tokens.WidthMethod.Unicode)
+    let total_w = ui.tokens.str_width_with(total_text, ui.tokens.WidthMethod.Unicode)
+    if label_w + 2 + total_w <= body {
+        (label.clone(), total_text.clone())
+    } else if total_w + 5 <= body {
+        let budget = body - total_w - 2
+        (
+            ui.tokens.fit_with(label, budget, ui.tokens.Cut.Right, ui.tokens.WidthMethod.Unicode),
+            total_text.clone(),
+        )
+    } else {
+        (
+            ui.tokens.fit_with(label, body, ui.tokens.Cut.Right, ui.tokens.WidthMethod.Unicode),
+            "",
+        )
+    }
+}
+
 /// One breakdown block: color-coded section header with the block total
 /// right, then the top `limit` entries (`shares_text` fallback on degenerate
 /// width).
@@ -1125,13 +1171,17 @@ fn shares_block(
         let .Some(share) = shares.get_view(i) else { continue }
         block_total += share.loc
     }
+    let total_text = format_grouped(block_total)
+    let (fit_label, fit_total) = fit_block_header(label, total_text, inner_w)
     v.row(tui.Box { gap: 1, height: .fixed(1) }) { mut v =>
         v.rich(tui.TextOptions {}) { mut v =>
             v.span("▍ ", tui.Style { foreground: color, bold: true })
-            v.span(label, tui.Style { foreground: color, bold: true })
+            v.span(fit_label, tui.Style { foreground: color, bold: true })
         }
         v.spacer(.Fill, .fixed(1))
-        v.text(format_grouped(block_total), tui.TextOptions { foreground: skin.quiet })
+        if fit_total != "" {
+            v.text(fit_total, tui.TextOptions { foreground: skin.quiet })
+        }
     }
     if shares.len() == 0 {
         v.text("  (none)", tui.TextOptions { dim: true, foreground: skin.quiet })
@@ -1174,13 +1224,17 @@ fn draw_hint(mut v: tui.View<Msg>, key: str, label: str, skin: Skin) {
 }
 
 /// Footer: responsive key hints left, commit span (wide) or commit count
-/// right. Thresholds assume the 2-cell content padding and keep every hint
-/// inside the row without clipping; the frame counter lives in the header.
+/// right. Widths assume the 2-cell content padding: full hints = 70 cells,
+/// medium ("play" instead of "play/pause") = 64, short = 32. The richest
+/// combination that fits the row wins instead of fixed column cutoffs.
 fn draw_footer(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
     let total = s.frames.len()
-    let right_text = if total == 0 {
+    let inner = sat_sub(cols, 2)
+    let count_text = "${total} commits"
+    let count_w = count_text.len()
+    let span_text = if total == 0 {
         ""
-    } else if cols >= 99 {
+    } else {
         match s.frames.get_view(0) {
             .Some(first) => match s.frames.get_view(total - 1) {
                 .Some(last) => "${bloodline.output.format_date(first.timestamp)} → ${bloodline.output.format_date(last.timestamp)}"
@@ -1188,21 +1242,44 @@ fn draw_footer(mut v: tui.View<Msg>, s: State, skin: Skin, cols: u64) {
             }
             .None => ""
         }
-    } else if (cols >= 86 && cols < 99) || (cols >= 46 && cols < 69) {
-        "${total} commits"
+    }
+    let span_w = span_text.len()
+    let full_w: u64 = 70
+    let medium_w: u64 = 64
+    let short_w: u64 = 32
+    // Pick the hint set and right text together so neither clips.
+    let mode: u64 = if span_text != "" && inner >= full_w + 1 + span_w {
+        4
+    } else if total > 0 && inner >= full_w + 1 + count_w {
+        3
+    } else if total > 0 && inner >= medium_w + 1 + count_w {
+        2
+    } else if inner >= full_w {
+        1
+    } else if inner >= medium_w {
+        0
+    } else if total > 0 && inner >= short_w + 1 + count_w {
+        5
+    } else {
+        6
+    }
+    let right_text = if mode == 4 {
+        span_text
+    } else if mode == 3 || mode == 2 || mode == 5 {
+        count_text
     } else {
         ""
     }
     v.row(tui.Box { gap: 1, width: .Fill, height: .fixed(1) }) { mut v =>
         v.rich(tui.TextOptions {}) { mut v =>
-            if cols >= 75 {
+            if mode == 1 || mode == 3 || mode == 4 {
                 draw_hint(mut v, "space", "play/pause", skin)
                 draw_hint(mut v, "←→", "step", skin)
                 draw_hint(mut v, "g/G", "ends", skin)
                 draw_hint(mut v, "m", "view", skin)
                 draw_hint(mut v, "+/-", "speed", skin)
                 draw_hint(mut v, "q", "quit", skin)
-            } else if cols >= 69 {
+            } else if mode == 0 || mode == 2 {
                 draw_hint(mut v, "space", "play", skin)
                 draw_hint(mut v, "←→", "step", skin)
                 draw_hint(mut v, "g/G", "ends", skin)
@@ -1226,23 +1303,31 @@ fn draw(s: State, mut v: tui.View<Msg>) {
     let skin = skin_from(v.theme())
     let cols = v.width().to_u64()
     let rows = v.height().to_u64()
-    // Right breakdown panel is a fixed 38-cell card on wide terminals
-    // (`Sizing.Fixed` is total width, border + padding included); narrow
-    // terminals get a proportional panel. Bars budget the inner width minus
-    // one safety cell so they never kiss the border.
-    let right_w: u64 = if cols > 60 { 38 } else { cols / 3 }
+    // Below 44 columns or 12 rows the dashboard cannot hold its chrome; keep
+    // the header and say what is missing instead of drawing clipped panels.
+    let too_small = cols < 44 || rows < 12
+    // Right breakdown panel needs room for `key  loc · pct%` rows and block
+    // headers: fixed 38 cells on wide terminals, compact 28 on medium ones,
+    // hidden below 64 so the chart takes the full width instead of clipping.
+    let right_w: u64 = if cols >= 74 { 38 } else if cols >= 64 { 28 } else { 0 }
     let right_inner = sat_sub(right_w, 5)
-    // Content padding (1 each side) + panel gap (1); `left_w` is the chart
-    // panel's total width.
-    let left_w: u64 = if cols > right_w + 3 { cols - right_w - 3 } else { cols / 2 }
-    // Chrome outside the panels: header row + meta + metrics + footer + the
-    // content column's gaps. Saturating so tiny terminals clip, never trap.
-    let panels_h = sat_sub(rows, 7)
+    // Content width (padding 1 each side) minus the breakdown panel and gap.
+    let left_w: u64 = if right_w > 0 { sat_sub(cols, right_w + 3) } else { sat_sub(cols, 2) }
+    // Metrics strip only draws when it fits; when hidden its row and gap are
+    // not reserved, so the chart gains two lines on narrow terminals.
+    let show_metrics = cols >= 56
+    // Chrome outside the panels: header row + meta + metrics + footer + gaps.
+    let panels_h = sat_sub(rows, if show_metrics { 7 } else { 5 })
+    // Chart content inside its panel: border (2) + header/divider (2); the
+    // chart then spends 3 rows (area: baseline + progress + dates; churn:
+    // progress + dates on top of the +1 passed below) so nothing clips.
+    let chart_budget = sat_sub(panels_h, 4)
+    let plot_rows = if chart_budget > 3 { chart_budget - 3 } else { 1 }
     // Chart plot inside its panel: border (2) + title/divider (2) + axis band
-    // (8) horizontally; baseline + progress + dates (3) vertically.
+    // (8) horizontally.
     let plot = Plot {
         cols: if left_w > 13 { left_w - 13 } else { 1 },
-        rows: if panels_h > 7 { panels_h - 7 } else { 2 },
+        rows: plot_rows,
     }
     let limits = block_limits(sat_sub(panels_h, 4))
     let total = s.frames.len()
@@ -1257,33 +1342,45 @@ fn draw(s: State, mut v: tui.View<Msg>) {
     let breakdown_right = if total > 0 && right_w >= 34 { "by loc" } else { "" }
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         draw_header(mut v, s, skin, cols)
-        v.col(tui.Box { padding: tui.Insets.x(1), width: .Fill, height: .Fill, gap: 1 }) { mut v =>
-            draw_meta_line(mut v, s, skin, cols)
-            draw_metrics_line(mut v, s, skin, cols)
-            v.row(tui.Box { gap: 1, width: .Fill, height: .Fill }) { mut v =>
-                let chart_box = tui.kit.resolve_panel_box(
-                    tui.Box { width: .Fill, height: .Fill, border: .Rounded, clip: true },
-                    v.theme(),
-                )
-                v.col_keyed("chart", chart_box) { mut v =>
-                    draw_panel_header(mut v, chart_title, chart_right, skin)
-                    draw_chart_panel(mut v, s, plot, skin)
-                }
-                let right_box = tui.kit.resolve_panel_box(
-                    tui.Box {
-                        width: .Fixed { cells: right_w.to_u16() },
-                        height: .Fill,
-                        border: .Rounded,
-                        clip: true,
-                    },
-                    v.theme(),
-                )
-                v.col_keyed("breakdown", right_box) { mut v =>
-                    draw_panel_header(mut v, "breakdown", breakdown_right, skin)
-                    draw_breakdown(mut v, s, right_inner, limits, skin)
+        if too_small {
+            if rows >= 2 {
+                v.col(tui.Box { padding: tui.Insets.x(1), width: .Fill, height: .Fill }) { mut v =>
+                    v.text("terminal too small — need 44×12", tui.TextOptions { foreground: skin.quiet })
                 }
             }
-            draw_footer(mut v, s, skin, cols)
+        } else {
+            v.col(tui.Box { padding: tui.Insets.x(1), width: .Fill, height: .Fill, gap: 1 }) { mut v =>
+                draw_meta_line(mut v, s, skin, cols)
+                if show_metrics {
+                    draw_metrics_line(mut v, s, skin)
+                }
+                v.row(tui.Box { gap: 1, width: .Fill, height: .Fill }) { mut v =>
+                    let chart_box = tui.kit.resolve_panel_box(
+                        tui.Box { width: .Fill, height: .Fill, border: .Rounded, clip: true },
+                        v.theme(),
+                    )
+                    v.col_keyed("chart", chart_box) { mut v =>
+                        draw_panel_header(mut v, chart_title, chart_right, skin)
+                        draw_chart_panel(mut v, s, plot, skin)
+                    }
+                    if right_w > 0 {
+                        let right_box = tui.kit.resolve_panel_box(
+                            tui.Box {
+                                width: .Fixed { cells: right_w.to_u16() },
+                                height: .Fill,
+                                border: .Rounded,
+                                clip: true,
+                            },
+                            v.theme(),
+                        )
+                        v.col_keyed("breakdown", right_box) { mut v =>
+                            draw_panel_header(mut v, "breakdown", breakdown_right, skin)
+                            draw_breakdown(mut v, s, right_inner, limits, skin)
+                        }
+                    }
+                }
+                draw_footer(mut v, s, skin, cols)
+            }
         }
     }
 }
@@ -1804,7 +1901,7 @@ test "churn split and levels scale both halves" {
     assert churn_level(5, 10, 8) == 32
     assert churn_level(10, 10, 0) == 0
     assert signed_axis_label(792, true, 6) == "  +792"
-    assert signed_axis_label(609, false, 6) == "  -609"
+    assert signed_axis_label(609, false, 6) == "  −609"
     assert signed_axis_label(1200, true, 6) == " +1.2k"
 }
 
@@ -1834,7 +1931,7 @@ test "churn view draws the pulse and readout" {
     assert app.contains("churn over time")
     assert app.contains("peak +10 · −6")
     assert app.contains("+10")
-    assert app.contains("-6")
+    assert app.contains("−6")
     // An addition-only history still draws one half.
     let single = State { title: "demo", frames: one_frame(), idx: 0, playing: false, tick: 0, metric: .Churn, speed: 2 }
     let app2 = tui.TestApp.new<Msg>(100, 30)
@@ -1888,4 +1985,59 @@ test "update jumps to first and last frames" {
     let empty = State { title: "empty", frames: [], idx: 0, playing: false, tick: 0, metric: .Loc, speed: 2 }
     assert update(mut empty, .Last) is .Redraw
     assert empty.idx == 0
+}
+
+test "metrics strip omits a zero churn side" {
+    let state = State { title: "demo", frames: churn_frames(), idx: 0, playing: false, tick: 0, metric: .Loc, speed: 2 }
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("+10")
+    assert !app.text().contains("−0")
+}
+
+test "breakdown header fits its total at medium widths" {
+    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0, metric: .Loc, speed: 4 }
+    let app = tui.TestApp.new<Msg>(64, 24)
+    app.draw { mut v => draw(state, mut v) }
+    let text = app.text()
+    assert app.contains("2/2")
+    assert app.contains("2x")
+    assert app.contains("paused")
+    assert app.contains("breakdown")
+    assert app.contains("DIRECTORY")
+    assert !text.contains("DIRECTORY5")
+    // A tight panel width shortens the label before it can collide.
+    let (label, total) = fit_block_header("DIRECTORY", "1,539", 15)
+    assert label == "DIREC…" && total == "1,539"
+    let (label2, total2) = fit_block_header("DIRECTORY", "1,234,567,890", 8)
+    assert label2 == "DIREC…" && total2 == ""
+}
+
+test "narrow terminals drop the breakdown and give the chart full width" {
+    let state = State { title: "demo", frames: churn_frames(), idx: 0, playing: false, tick: 0, metric: .Loc, speed: 2 }
+    let app = tui.TestApp.new<Msg>(60, 20)
+    app.draw { mut v => draw(state, mut v) }
+    let text = app.text()
+    assert !text.contains("breakdown")
+    assert !text.contains("DIRECTORY")
+    assert app.contains("loc over time")
+    assert app.contains("now 10 · peak 10")
+}
+
+test "short terminals keep the churn footer dates" {
+    let state = State { title: "demo", frames: churn_frames(), idx: 1, playing: false, tick: 0, metric: .Churn, speed: 2 }
+    let app = tui.TestApp.new<Msg>(44, 14)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("churn over time")
+    assert app.contains("peak +10 · −6")
+    assert app.contains(bloodline.output.format_date(1704103200))
+    assert app.contains(bloodline.output.format_date(1709200800))
+}
+
+test "tiny terminals show a message instead of clipped panels" {
+    let state = State { title: "demo", frames: tiny_frames(), idx: 1, playing: false, tick: 0, metric: .Loc, speed: 2 }
+    let app = tui.TestApp.new<Msg>(40, 10)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("bloodline — demo")
+    assert app.contains("terminal too small")
 }

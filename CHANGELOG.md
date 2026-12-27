@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Player UI at narrow and short terminals: the breakdown panel is hidden
+  below 64 columns (and uses a compact 28-cell card at 64–73) so block
+  headers no longer collide with totals and keys no longer crush; the chart
+  takes the full width instead. The hidden metrics strip no longer leaves
+  blank rows, the churn chart no longer clips its date footer at short
+  heights, the header truncates its title instead of dropping the playback
+  state, the metrics strip omits a zero churn side, the footer picks hints
+  and right text that fit, axis minus signs match the readout, and
+  terminals below 44×12 show a short message instead of clipped panels.
+
 ### Changed
 
 - Player UI: the default chart is now a commit-churn pulse — additions rise
