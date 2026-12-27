@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state, the metrics strip omits a zero churn side, the footer picks hints
   and right text that fit, axis minus signs match the readout, and
   terminals below 44×12 show a short message instead of clipped panels.
+- Churn pulse: falling deletion bars and dim future bars fill partial cells
+  from the top, so they connect to the row above instead of showing detached
+  blocks. Re-recorded `docs/assets/demo.gif`.
 
 ### Changed
 

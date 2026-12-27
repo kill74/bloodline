@@ -691,6 +691,14 @@ pub fn lower_glyph(eighths: u64) -> str {
     }
 }
 
+/// Lead glyph for an upper-eighths fill of 1..=7 drawn with `reverse: true`
+/// (full block for 8, space for 0): the reversed lower glyph leaves the top
+/// `eighths` of the cell filled. Used by falling bar tips so they touch the
+/// row above instead of floating at the bottom of the cell.
+pub fn upper_glyph(eighths: u64) -> str {
+    if eighths >= 8 { "█" } else if eighths == 0 { " " } else { lower_glyph(8 - eighths) }
+}
+
 /// First 7 chars of an oid (whole oid when shorter — never traps).
 pub fn short_oid(oid: str) -> str {
     if oid.len() >= 7 { oid[0..7].clone() } else { oid.clone() }
@@ -970,14 +978,20 @@ fn draw_churn_chart(mut v: tui.View<Msg>, s: State, cols: u64, rows: u64, skin: 
                     let is_tip = cell > 0 && e <= level * 8
                     if cell == 0 {
                         v.span(" ", tui.Style {})
-                    } else if current {
-                        v.span(lower_glyph(cell), tui.Style { foreground: top_color(1000) })
-                    } else if future {
-                        v.span(lower_glyph(cell), tui.Style { foreground: skin.ghost })
-                    } else if is_tip {
-                        v.span(lower_glyph(cell), tui.Style { foreground: tip_color })
                     } else {
-                        v.span("█", tui.Style { foreground: body_color })
+                        let falling = !is_add
+                        let glyph = if falling { upper_glyph(cell) } else { lower_glyph(cell) }
+                        let reverse = falling && cell < 8
+                        let color = if current {
+                            top_color(1000)
+                        } else if future {
+                            skin.ghost
+                        } else if is_tip {
+                            tip_color
+                        } else {
+                            body_color
+                        }
+                        v.span(glyph, tui.Style { foreground: color, reverse })
                     }
                 }
             }
@@ -1843,6 +1857,11 @@ test "single-frame and file-series chart levels" {
     assert lower_glyph(1) == "▁"
     assert lower_glyph(4) == "▄"
     assert lower_glyph(8) == "█"
+    assert upper_glyph(0) == " "
+    assert upper_glyph(1) == "▇"
+    assert upper_glyph(4) == "▄"
+    assert upper_glyph(7) == "▁"
+    assert upper_glyph(8) == "█"
 }
 
 test "metric toggle cycles churn, loc, and files" {
