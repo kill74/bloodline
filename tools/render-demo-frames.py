@@ -48,6 +48,7 @@ HALF_DN = (226, 226, 231)  # ▄
 BLOCK = (219, 226, 231)  # █
 LIGHT = (96, 125, 139)  # ▒
 DIMBAR = (38, 50, 56)  # ▒ dim
+LOWER_BLOCKS = {"▁": 1, "▂": 2, "▃": 3, "▄": 4, "▅": 5, "▆": 6, "▇": 7}
 
 
 def ansi256(n):
@@ -142,19 +143,19 @@ def render(ansi_text):
                     cx = x * CW
                     fill = bg if not reverse else fg
                     if fill != BG:
-                        d.rectangle([cx, cy, cx + CW, cy + CH], fill=fill)
+                        d.rectangle([cx, cy, cx + CW - 1, cy + CH - 1], fill=fill)
                     glyph = fg if not reverse else bg
                     if ch == "█":
                         # Solid block glyph: fill the whole cell (seamless bars
                         # and chart surface, like a real terminal).
                         d.rectangle([cx, cy, cx + CW - 1, cy + CH - 1], fill=glyph)
-                    elif ch == "▀":
+                    elif ch in LOWER_BLOCKS:
+                        # Partial lower block: fill the exact bottom fraction so
+                        # stacked bars stay seamless and reversed cells cut
+                        # cleanly from the top.
+                        top = cy + CH - round(CH * LOWER_BLOCKS[ch] / 8)
                         d.rectangle(
-                            [cx + 1, cy + 1, cx + CW - 1, cy + CH // 2], fill=glyph
-                        )
-                    elif ch == "▄":
-                        d.rectangle(
-                            [cx + 1, cy + CH // 2, cx + CW - 1, cy + CH - 2], fill=glyph
+                            [cx, top, cx + CW - 1, cy + CH - 1], fill=glyph
                         )
                     elif ch == "▒":
                         # Dithered fill.
